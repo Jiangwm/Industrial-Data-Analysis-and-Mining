@@ -1,0 +1,38 @@
+# 运行环境：conda env "agents"（Python 3.12）
+# PyTorch 请单独从 CUDA 索引安装（当前驱动 560.94 最高支持 CUDA 12.6）：
+#   conda run -n agents python -m pip install "torch==2.14.1" torchvision --index-url https://download.pytorch.org/whl/cu126
+# 已验证版本：torch 2.14.1+cu126, torchvision 0.29.1+cu126
+
+# 数据分析
+numpy
+pandas
+scipy
+matplotlib
+seaborn
+scikit-learn
+joblib
+
+# Notebook
+jupyterlab
+ipykernel
+
+# 深度学习 / 计算机视觉（torch、torchvision 单独安装 CUDA 版）
+pillow
+opencv-python
+timm
+ultralytics
+tqdm
+
+# 智能体
+# openai 保持 1.x：环境中已有的 camel-ai、hello-agents 要求 openai<2
+openai>=1.86,<2
+langchain
+langchain-community
+langchain-openai>=1.0,<2
+langgraph
+chromadb
+sentence-transformers
+streamlit
+gradio
+python-dotenv
+sqlalchemy

@@ -1,2 +1,85 @@
 ﻿# Industrial-Data-Analysis-and-Mining
 
+工业数据分析与挖掘综合实训仓库，围绕两类典型工业数据场景展开探索分析与算法建模：
+- **一维时序振动信号（PHM / 故障诊断与 RUL 预测）**：西安交通大学–昇阳科技 **XJTU-SY** 滚动轴承加速寿命试验数据集
+- **二维工业视觉图像（表面缺陷分类与目标检测）**：东北大学 **NEU-CLS** 与 **NEU-DET** 热轧带钢表面缺陷数据集
+
+---
+
+## 仓库目录结构
+
+```text
+Industrial-Data-Analysis-and-Mining/
+├── README.md                  # 项目总览与文档/数据索引
+├── requirements.txt           # Python 依赖环境
+├── docs/                      # 数据集元数据说明与建模实操指南（纳入 Git 管理）
+│   ├── XJTU-SY/               # XJTU-SY 滚动轴承数据集文档（4 篇）
+│   └── NEU/                   # NEU-CLS & NEU-DET 表面缺陷数据集文档（3 篇）
+└── datasets/                  # 本地实验数据目录（已在 .gitignore 中忽略）
+    ├── XJTU-SY/               # 择取工况 1（35Hz12kN）全寿命振动数据，约 774.7 MB
+    └── NEU-DET/               # 包含 NEU-CLS 与 NEU-DET 两套视觉数据，约 102.0 MB
+```
+
+---
+
+## 一、`docs/` 元数据说明文档
+
+所有元数据均核验自原始官方文献、标注样本与实际文件结构，便于快速查阅参数、对齐基准与规避数据工程陷阱。
+
+### 1. XJTU-SY 滚动轴承数据集文档（`docs/XJTU-SY/`）
+
+| 文档 | 内容摘要 |
+| :--- | :--- |
+| [docs/XJTU-SY/README.md](docs/XJTU-SY/README.md) | 总览导航、快速参数卡（25.6 kHz / 1 min / 1.28 s / 32,768 点）、目录规范与官方引用格式 |
+| [docs/XJTU-SY/01_dataset_metadata.md](docs/XJTU-SY/01_dataset_metadata.md) | 试验台与采集系统、LDK UER204 几何参数、3 种工况及理论故障特征频率（FTF/BPFO/BPFI/BSF）、全部 15 个轴承样本明细表、失效阈值两种口径（$10\times A_h$ 与 $20\text{ g}$）及与 IMS/FEMTO-ST 对比 |
+| [docs/XJTU-SY/02_references_summary.md](docs/XJTU-SY/02_references_summary.md) | `Important References` 全部 5 篇文献精读（区分 3 篇直接评测 XJTU-SY 的文献与 2 篇同团队可迁移方法论文献）及公开基准成绩表（IEEE TR 2018 混合预测 CRA、MSSP 2019 DSCN Score/RMSE） |
+| [docs/XJTU-SY/03_analysis_and_modeling_guide.md](docs/XJTU-SY/03_analysis_and_modeling_guide.md) | 8 个高频工程避坑点（CSV 整数排序、归一化 RUL 反算、逐帧 z-score 权衡、水平通道载荷敏感性等）、按任务推荐建模路线与 Python 读取/包络谱模板 |
+
+### 2. NEU-CLS & NEU-DET 表面缺陷数据集文档（`docs/NEU/`）
+
+| 文档 | 内容摘要 |
+| :--- | :--- |
+| [docs/NEU/README.md](docs/NEU/README.md) | 总览导航、NEU-CLS 与 NEU-DET 规格对比速查卡、6 类缺陷中英文及文件前缀对照表与官方引用格式 |
+| [docs/NEU/01_dataset_metadata.md](docs/NEU/01_dataset_metadata.md) | 6 类热轧带钢缺陷的视觉特征与易混淆难点、图像格式与通道规范、Pascal VOC XML 标注结构逐字段解析 |
+| [docs/NEU/02_analysis_and_modeling_guide.md](docs/NEU/02_analysis_and_modeling_guide.md) | 7 个高频工程避坑点（`Thumbs.db` 过滤、单通道灰度适配、无预设划分、两数据集同源防泄露等）、分类/检测推荐路线与 Python 加载/VOC 转 YOLO 模板 |
+
+---
+
+## 二、`datasets/` 本地实验数据
+
+> 说明：`/datasets/` 已配置在 `.gitignore` 中，不随代码库提交。以下为当前本地 `datasets/` 目录的实测结构与规模（总计约 **876.7 MB**）。
+
+### 1. XJTU-SY 轴承振动数据（`datasets/XJTU-SY/`，约 774.7 MB）
+
+为兼顾本地磁盘与训练效率，当前本地择取了全数据集 3 个工况中最轻量的 **工况 1（`35Hz12kN`：转速 2,100 rpm / 转频 35 Hz，水平径向载荷 12 kN）**，包含该工况下全部 5 个轴承的完整全寿命周期数据（共 **616 个 CSV**，支持单工况 4 训练 / 1 测试或 5 折留一交叉验证）：
+
+| 本地路径 | CSV 数量 | 实际寿命 | 磁盘体积 | 失效部位 |
+| :--- | :---: | :---: | :---: | :--- |
+| `datasets/XJTU-SY/35Hz12kN/Bearing1_1/` | 123 | 2 h 3 min | 154.6 MB | 外圈（裂损） |
+| `datasets/XJTU-SY/35Hz12kN/Bearing1_2/` | 161 | 2 h 41 min | 199.9 MB | 外圈 |
+| `datasets/XJTU-SY/35Hz12kN/Bearing1_3/` | 158 | 2 h 38 min | 199.4 MB | 外圈 |
+| `datasets/XJTU-SY/35Hz12kN/Bearing1_4/` | 122 | 2 h 2 min | 155.8 MB | 保持架（断裂） |
+| `datasets/XJTU-SY/35Hz12kN/Bearing1_5/` | 52 | 52 min | 65.0 MB | 内圈 + 外圈（复合故障） |
+
+- **数据格式**：每个 CSV 含 `32,768` 行 × 2 列（水平通道、竖直通道），采样率 25.6 kHz、间隔 1 min。
+- **理论故障特征频率（35 Hz）**：`FTF = 13.49 Hz`、`BPFO = 107.91 Hz`、`BPFI = 172.09 Hz`、`BSF = 72.33 Hz`。
+- **注**：云端完整数据另包含工况 2（`37.5Hz11kN`，1,566 个 CSV，约 2.0 GB，含单一内圈故障）与工况 3（`40Hz10kN`，7,034 个 CSV，约 9.0 GB），以及仅作报告配图用的 `Photographs/`；后续如需跨工况迁移实验可按需补充。
+
+### 2. NEU 钢材表面缺陷视觉数据（`datasets/NEU-DET/`，约 102.0 MB）
+
+本地 `datasets/NEU-DET/` 下同时存放了**图像分类（NEU-CLS）**与**目标检测（NEU-DET）**两套完整数据集，均覆盖 6 类缺陷（`crazing` / `inclusion` / `patches` / `pitted_surface` / `rolled-in_scale` / `scratches`），每类 300 张、共 1,800 张 `200 × 200` 单通道灰度图：
+
+| 本地路径 | 任务类型 | 文件构成 | 磁盘体积 | 备注 |
+| :--- | :--- | :--- | :---: | :--- |
+| `datasets/NEU-DET/NEU-CLS/` | 6 分类 | 1,800 张 `.bmp` + 1 个 `Thumbs.db` | 75.2 MB | 文件名前缀即标签（`Cr/In/Pa/PS/RS/Sc`），无预设划分 |
+| `datasets/NEU-DET/NEU-DET/IMAGES/` | 目标检测（图像） | 1,800 张 `.jpg` | 25.5 MB | 与 `ANNOTATIONS/` 中 XML 严格一一对应 |
+| `datasets/NEU-DET/NEU-DET/ANNOTATIONS/` | 目标检测（标注） | 1,800 个 `.xml`（Pascal VOC） | 1.3 MB | 单图可含多个边界框，无预设 `train/val` 划分 |
+
+---
+
+## 三、数据使用关键提醒
+
+1. **XJTU-SY 文件排序**：CSV 按 `1.csv ~ N.csv` 命名，代码读取时务必按文件名整数值排序（`key=lambda p: int(p.stem)`），切勿使用默认字典序。
+2. **XJTU-SY 通道与划分**：径向载荷沿水平方向施加，单通道特征/包络谱分析优先选水平通道；训练与测试必须按**轴承个体**划分，严禁将同一轴承的相邻时间片打乱造成数据泄露。
+3. **NEU-CLS 杂文件过滤**：`datasets/NEU-DET/NEU-CLS/` 内含 Windows 缩略图缓存 `Thumbs.db`，扫描图像时务必限定 `*.bmp`。
+4. **NEU 两数据集同源性**：`NEU-CLS` 与 `NEU-DET` 源自同一批 1,800 张图，严禁跨数据集混用训练/测试造成数据泄露。
