@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "idam"
+version = "0.1.0"
+description = "工业数据分析与挖掘综合实训：轴承诊断、视觉质检与双智能体"
+requires-python = ">=3.12"
+
+[tool.setuptools.packages.find]
+include = ["idam*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+# 临时目录放在项目内：本机 %TEMP%\pytest-of-<用户名> 无访问权限。相对路径按运行目录解析，请在项目根目录运行 pytest
+addopts = "-ra --basetemp=.pytest_tmp"

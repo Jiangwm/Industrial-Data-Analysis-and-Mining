@@ -12,6 +12,12 @@
 Industrial-Data-Analysis-and-Mining/
 ├── README.md                  # 项目总览与文档/数据索引
 ├── requirements.txt           # Python 依赖环境
+├── pyproject.toml             # 项目包 idam 与 pytest 配置
+├── idam/                      # 项目源码包（可复用逻辑）
+│   └── bearing/               # XJTU-SY：元数据、快照特征表、划分方案、包络谱、导出命令
+├── configs/                   # 配置文件（如 bearing.toml：数据目录、划分方案）
+├── tests/                     # pytest 测试，测试数据在临时目录中生成
+├── results/                   # 特征表、模型、指标与图表输出（已在 .gitignore 中忽略）
 ├── docs/                      # 数据集元数据说明与建模实操指南（纳入 Git 管理）
 │   ├── XJTU-SY/               # XJTU-SY 滚动轴承数据集文档（4 篇）
 │   └── NEU/                   # NEU-CLS & NEU-DET 表面缺陷数据集文档（3 篇）
@@ -19,6 +25,23 @@ Industrial-Data-Analysis-and-Mining/
     ├── XJTU-SY/               # 择取工况 1（35Hz12kN）全寿命振动数据，约 774.7 MB
     └── NEU-DET/               # 包含 NEU-CLS 与 NEU-DET 两套视觉数据，约 102.0 MB
 ```
+
+---
+
+## 代码运行
+
+在项目根目录、conda 环境 `agents` 中运行：
+
+```powershell
+# 运行全部测试
+conda run -n agents python -m pytest
+
+# 导出轴承快照特征表到 results/bearing/snapshot_features_<划分方案>.csv
+conda run -n agents python -m idam.bearing.export_features
+```
+
+- 划分方案在 `configs/bearing.toml` 的 `split` 中设置：只有工况 1 数据时用 `within_bearing_time`（同轴承内训练 20%~55%、测试 55%~70%）；补齐工况 2、3 后改为 `fixed_bearing`（ADR-0001 固定轴承划分）。也可用 `--split` 临时覆盖。
+- 若 `conda run` 在打印中文输出时报 `UnicodeEncodeError: 'gbk'`，加上 `--no-capture-output`，如 `conda run --no-capture-output -n agents python -m pytest`。
 
 ---
 

@@ -1,0 +1,70 @@
+"""轴承数据的两种划分方案（见 docs/adr/0001-failure-location-labels-and-fixed-bearing-split.md）。
+
+- fixed_bearing：ADR-0001 的固定轴承划分，补齐工况 2、3 数据后使用，报告结论以它为准。
+- within_bearing_time：只有工况 1 数据时的临时方案，同一轴承内按寿命进度划分，测试结果偏乐观。
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import pandas as pd
+
+from idam.bearing.dataset import build_snapshot_table, check_bearing_data
+from idam.bearing.metadata import BEARINGS
+
+
+@dataclass(frozen=True)
+class SplitScheme:
+    name: str
+    train_bearings: tuple[str, ...]
+    test_bearings: tuple[str, ...]
+    train_progress: tuple[float, float]  # 寿命进度区间 (lo, hi]
+    test_progress: tuple[float, float]
+    train_max_snapshots: int | None  # 每个训练轴承的快照上限
+
+
+_FIXED_TEST = ("Bearing1_2", "Bearing1_5", "Bearing2_3", "Bearing3_4", "Bearing3_5")
+_CONDITION_1 = tuple(b for b, meta in BEARINGS.items() if meta.condition == "35Hz12kN")
+
+SPLIT_SCHEMES: dict[str, SplitScheme] = {
+    s.name: s
+    for s in (
+        SplitScheme(
+            name="fixed_bearing",
+            train_bearings=tuple(b for b in BEARINGS if b not in _FIXED_TEST),
+            test_bearings=_FIXED_TEST,
+            train_progress=(0.20, 0.55),
+            test_progress=(0.55, 0.70),
+            train_max_snapshots=200,
+        ),
+        SplitScheme(
+            name="within_bearing_time",
+            train_bearings=_CONDITION_1,
+            test_bearings=_CONDITION_1,
+            train_progress=(0.20, 0.55),
+            test_progress=(0.55, 0.70),
+            train_max_snapshots=200,
+        ),
+    )
+}
+
+
+def get_split_scheme(name: str) -> SplitScheme:
+    try:
+        return SPLIT_SCHEMES[name]
+    except KeyError:
+        raise KeyError(f"未知的划分方案 {name!r}，可选：{', '.join(SPLIT_SCHEMES)}") from None
+
+
+def build_split_table(data_root: str | Path, scheme: SplitScheme) -> pd.DataFrame:
+    """按划分方案生成训练、测试快照特征表并纵向拼接，subset 列取 "train" 或 "test"。"""
+    # 训练、测试一起检查目录，缺任一轴承都在提取特征前报错
+    check_bearing_data(data_root, dict.fromkeys(scheme.train_bearings + scheme.test_bearings))
+    train = build_snapshot_table(
+        data_root, scheme.train_bearings, scheme.train_progress, max_snapshots=scheme.train_max_snapshots
+    )
+    test = build_snapshot_table(data_root, scheme.test_bearings, scheme.test_progress)
+    return pd.concat(
+        [train.assign(subset="train"), test.assign(subset="test")],
+        ignore_index=True,
+    )

@@ -2,3 +2,6 @@
 /.kiro/skills/
 /.claude/skills/
 /datasets/
+/.pytest_tmp/
+/results/
+__pycache__/
