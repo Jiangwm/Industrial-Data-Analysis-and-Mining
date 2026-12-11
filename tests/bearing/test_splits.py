@@ -8,6 +8,10 @@ from idam.bearing.splits import build_split_table, get_split_scheme
 CONDITION_1 = ["Bearing1_1", "Bearing1_2", "Bearing1_3", "Bearing1_4", "Bearing1_5"]
 
 
+def snapshot_keys(table) -> set[tuple[str, int]]:
+    return set(zip(table["bearing_id"], table["snapshot_index"]))
+
+
 def test_fixed_bearing_split_follows_adr_0001():
     scheme = get_split_scheme("fixed_bearing")
 
@@ -15,6 +19,7 @@ def test_fixed_bearing_split_follows_adr_0001():
     assert not set(scheme.train_bearings) & set(scheme.test_bearings)
     assert set(scheme.train_bearings) | set(scheme.test_bearings) == set(BEARINGS)
     assert scheme.train_progress == (0.20, 0.55)
+    assert scheme.test_progress == (0.55, 0.70)
     assert scheme.train_max_snapshots == 200
 
 
@@ -43,12 +48,11 @@ def test_split_table_marks_subsets_without_overlap(data_root, write_bearing):
     assert set(train["bearing_id"]) == set(test["bearing_id"]) == set(CONDITION_1)
     assert train["life_progress"].between(0.20, 0.55, inclusive="right").all()
     assert test["life_progress"].between(0.55, 0.70, inclusive="right").all()
-    keys = lambda df: set(zip(df["bearing_id"], df["snapshot_index"]))  # noqa: E731
-    assert not keys(train) & keys(test)
+    assert not snapshot_keys(train) & snapshot_keys(test)
     # Bearing1_1（123 个快照）：训练 25~67，测试 68~86
-    b11 = table[table["bearing_id"] == "Bearing1_1"]
-    assert b11[b11["subset"] == "train"]["snapshot_index"].tolist() == list(range(25, 68))
-    assert b11[b11["subset"] == "test"]["snapshot_index"].tolist() == list(range(68, 87))
+    bearing_1_1 = table[table["bearing_id"] == "Bearing1_1"]
+    assert bearing_1_1[bearing_1_1["subset"] == "train"]["snapshot_index"].tolist() == list(range(25, 68))
+    assert bearing_1_1[bearing_1_1["subset"] == "test"]["snapshot_index"].tolist() == list(range(68, 87))
 
 
 def test_fixed_split_on_condition_1_only_data_is_reported(data_root, write_bearing):

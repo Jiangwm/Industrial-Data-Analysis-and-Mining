@@ -83,10 +83,11 @@ def test_spectral_shape_separates_tone_from_white_noise(data_root, write_bearing
     noise = np.random.default_rng(0).normal(size=N)
     row = first_row(data_root, write_bearing, cosine(400), noise)
 
-    # 单频信号：能量集中在 1 个频点，谱熵与谱平坦度接近 0；单边幅值谱 129 个频点中只有 1 个为 A
+    # 单频信号：能量集中在 1 个频点，谱熵与谱平坦度接近 0
+    # 谱形状统计不含直流：单边谱 129 个频点去掉直流后剩 128 个，其中只有 1 个为 A
     assert row["h_spec_entropy"] == pytest.approx(0.0, abs=1e-6)
     assert row["h_spec_flatness"] < 1e-6
-    assert row["h_spec_mean"] == pytest.approx(2.0 / 129)
+    assert row["h_spec_mean"] == pytest.approx(2.0 / 128)
     # 白噪声：能量均匀分布，谱熵接近 1，谱平坦度约为 e^-γ ≈ 0.56
     assert row["v_spec_entropy"] > 0.85
-    assert 0.3 < row["v_spec_flatness"] < 0.8
+    assert 0.45 < row["v_spec_flatness"] < 0.7

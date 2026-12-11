@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from idam.bearing.metadata import BEARINGS, CONDITIONS, fault_frequencies
+from idam.bearing.metadata import BEARINGS, COMPOUND, CONDITIONS, FAILURE_LOCATION_ZH, fault_frequencies
 
 DOC = Path(__file__).resolve().parents[2] / "docs" / "XJTU-SY" / "01_dataset_metadata.md"
 
@@ -14,11 +14,12 @@ BEARING_ROW = re.compile(r"^\| (\d) \| `([^/`]+)/(Bearing\d_\d)` \| ([\d,]+) \| 
 # 第 3.2 节故障频率表，如：| 工况 1 (`35Hz12kN`) | 35.00 | 13.49 | **107.91** | 172.09 | 72.33 |
 FREQ_ROW = re.compile(r"^\| 工况 \d \(`([^`]+)`\) \|(.+)\|\s*$", re.M)
 
-ZH_TO_LOCATION = {"外圈": "outer_race", "内圈": "inner_race", "保持架": "cage"}
+ZH_TO_LOCATION = {zh: code for code, zh in FAILURE_LOCATION_ZH.items()}
 
 
 def doc_failure_location(zh: str) -> str:
-    return "compound" if "、" in zh else ZH_TO_LOCATION[zh]
+    """文档中多个部件用顿号分隔（如“内圈、外圈”），即复合故障。"""
+    return COMPOUND if "、" in zh else ZH_TO_LOCATION[zh]
 
 
 def test_bearing_table_matches_dataset_doc():

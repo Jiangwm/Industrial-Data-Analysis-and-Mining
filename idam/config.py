@@ -4,7 +4,6 @@ from pathlib import Path
 import tomllib
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_DIR = PROJECT_ROOT / "configs"
 
 
 def project_path(path: str | Path) -> Path:

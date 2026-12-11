@@ -10,7 +10,7 @@ from pathlib import Path
 import pandas as pd
 
 from idam.bearing.dataset import build_snapshot_table, check_bearing_data
-from idam.bearing.metadata import BEARINGS
+from idam.bearing.metadata import BEARINGS, CONDITIONS
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,7 @@ class SplitScheme:
 
 
 _FIXED_TEST = ("Bearing1_2", "Bearing1_5", "Bearing2_3", "Bearing3_4", "Bearing3_5")
-_CONDITION_1 = tuple(b for b, meta in BEARINGS.items() if meta.condition == "35Hz12kN")
+_CONDITION_1 = tuple(b for b, meta in BEARINGS.items() if CONDITIONS[meta.condition].number == 1)
 
 SPLIT_SCHEMES: dict[str, SplitScheme] = {
     s.name: s

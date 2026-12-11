@@ -14,7 +14,7 @@ BANDS = {"0_1k": (0.0, 1_000.0), "1_3k": (1_000.0, 3_000.0), "3_6k": (3_000.0, 6
 _TINY = np.finfo(np.float64).tiny  # 防止 log(0)
 
 
-def _div(numerator: float, denominator: float) -> float:
+def _safe_ratio(numerator: float, denominator: float) -> float:
     """比值类特征在退化信号（如全零、常数）上没有定义，记为 0。"""
     return float(numerator / denominator) if denominator != 0 else 0.0
 
@@ -25,8 +25,8 @@ def _moments(values: np.ndarray) -> tuple[float, float, float, float]:
     centered = values - mean
     variance = float(np.mean(centered**2))
     std = np.sqrt(variance)
-    skewness = _div(np.mean(centered**3), std**3)
-    kurtosis = _div(np.mean(centered**4), variance**2)
+    skewness = _safe_ratio(np.mean(centered**3), std**3)
+    kurtosis = _safe_ratio(np.mean(centered**4), variance**2)
     return mean, variance, skewness, kurtosis
 
 
@@ -46,22 +46,25 @@ def time_features(x: np.ndarray) -> dict[str, float]:
         "std": float(np.sqrt(variance)),
         "skewness": skewness,
         "kurtosis": kurtosis,
-        "crest_factor": _div(peak, rms),  # 峰值因子
-        "shape_factor": _div(rms, mean_abs),  # 波形因子
-        "impulse_factor": _div(peak, mean_abs),  # 脉冲因子
-        "margin_factor": _div(peak, mean_sqrt_abs**2),  # 裕度因子
+        "crest_factor": _safe_ratio(peak, rms),  # 峰值因子
+        "shape_factor": _safe_ratio(rms, mean_abs),  # 波形因子
+        "impulse_factor": _safe_ratio(peak, mean_abs),  # 脉冲因子
+        "margin_factor": _safe_ratio(peak, mean_sqrt_abs**2),  # 裕度因子
     }
 
 
 def frequency_features(x: np.ndarray, fs: float) -> dict[str, float]:
     freqs, amplitude, power = one_sided_spectrum(x, fs)
-    spec_mean, spec_var, spec_skewness, spec_kurtosis = _moments(amplitude)
     total = float(np.sum(power))
+    # 谱形状统计不含直流频点：去均值后直流功率约为 0，留着会压低几何均值、拉偏谱平坦度
+    shape_amplitude, shape_power = amplitude[1:], power[1:]
+    spec_mean, spec_var, spec_skewness, spec_kurtosis = _moments(shape_amplitude)
 
-    p = power / total if total > 0 else np.zeros_like(power)
+    shape_total = float(np.sum(shape_power))
+    p = shape_power / shape_total if shape_total > 0 else np.zeros_like(shape_power)
     nonzero = p[p > 0]
-    entropy = _div(-np.sum(nonzero * np.log(nonzero)), np.log(len(p)))  # 归一化到 0~1
-    flatness = _div(np.exp(np.mean(np.log(power + _TINY))), np.mean(power))  # 几何均值 / 算术均值
+    entropy = _safe_ratio(-np.sum(nonzero * np.log(nonzero)), np.log(len(p)))  # 归一化到 0~1
+    flatness = _safe_ratio(np.exp(np.mean(np.log(shape_power + _TINY))), np.mean(shape_power))  # 几何均值 / 算术均值
 
     features = {
         "spec_mean": spec_mean,
@@ -74,7 +77,7 @@ def frequency_features(x: np.ndarray, fs: float) -> dict[str, float]:
     for name, (lo, hi) in BANDS.items():
         energy = float(np.sum(power[(freqs >= lo) & (freqs < hi)]))
         features[f"band_{name}_energy"] = energy
-        features[f"band_{name}_ratio"] = _div(energy, total)
+        features[f"band_{name}_ratio"] = _safe_ratio(energy, total)
     return features
 
 
