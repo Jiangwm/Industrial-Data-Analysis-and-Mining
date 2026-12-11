@@ -16,6 +16,9 @@ joblib
 jupyterlab
 ipykernel
 
+# 测试
+pytest
+
 # 深度学习 / 计算机视觉（torch、torchvision 单独安装 CUDA 版）
 pillow
 opencv-python
