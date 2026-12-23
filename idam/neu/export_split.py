@@ -13,6 +13,7 @@ import pandas as pd
 
 from idam.config import PROJECT_ROOT, load_config, project_path
 from idam.neu.dataset import build_split_table
+from idam.neu.eda import split_counts
 
 DEFAULT_CONFIG = "configs/neu.toml"
 PATH_COLUMNS = ("cls_path", "det_image", "det_annotation")
@@ -52,8 +53,7 @@ def main(argv: list[str] | None = None) -> Path:
         raise SystemExit(f"错误：{e}") from None
     out_path = write_split(table, project_path(config["results_dir"]) / "split.csv")
 
-    counts = table.groupby(["defect_class", "subset"]).size().unstack()[["train", "val", "test"]]
-    print(counts.to_string())
+    print(split_counts(table).to_string())
     print(f"共 {len(table)} 张图，已写入 {out_path}")
     return out_path
 

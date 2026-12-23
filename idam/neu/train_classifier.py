@@ -11,7 +11,7 @@
     history.csv、train.log 每个 epoch 的损失、准确率与用时
     metrics.json           测试集 Accuracy、Macro-F1、6×6 混淆矩阵、各类指标、误判清单
     confusion_matrix.png、training_curves.png
-所有模型训练完后汇总到 <results_dir>/cls/summary.csv。
+所有模型训练完后汇总到 <results_dir>/cls/summary.csv；本次使用的划分表同时写入 <results_dir>/split.csv。
 """
 
 import argparse
@@ -33,6 +33,7 @@ from torch.utils.data import DataLoader
 from idam.config import load_config, project_path
 from idam.evaluation import classification_metrics, confusion_between
 from idam.neu.classifier_data import INPUT_SIZE, NeuClsDataset
+from idam.neu.dataset import SUBSETS
 from idam.neu.export_split import split_from_config, write_split
 from idam.neu.metadata import CLASS_NAMES, CLASS_ZH
 from idam.neu.models import CLASSIFIERS, build_classifier
@@ -90,7 +91,7 @@ def train_one(name: str, split: pd.DataFrame, cfg: dict, out_dir: Path, device: 
     set_seed(cfg["seed"])
     amp = bool(cfg["amp"]) and device.type == "cuda"
 
-    subsets = {s: split[split["subset"] == s] for s in ("train", "val", "test")}
+    subsets = {s: split[split["subset"] == s] for s in SUBSETS}
     datasets = {s: NeuClsDataset(rows, train=(s == "train")) for s, rows in subsets.items()}
     generator = torch.Generator().manual_seed(cfg["seed"])
     loaders = {
@@ -189,8 +190,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", default=DEFAULT_CONFIG, help=f"配置文件（默认 {DEFAULT_CONFIG}）")
     parser.add_argument("--model", choices=CLASSIFIERS, action="append", help="要训练的模型，可重复；默认取配置")
     parser.add_argument("--epochs", type=int, help="覆盖配置中的 epochs")
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--device", default="cuda", help="训练设备，默认 cuda；没有 GPU 时须显式指定 --device cpu")
     args = parser.parse_args(argv)
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        raise SystemExit("错误：未检测到可用的 CUDA GPU。请检查 PyTorch 是否为 CUDA 构建，或用 --device cpu 在 CPU 上训练。")
 
     config = load_config(args.config)
     cfg = dict(config["classifier"])

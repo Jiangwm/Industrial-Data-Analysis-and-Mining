@@ -5,8 +5,8 @@ from matplotlib.figure import Figure
 import pandas as pd
 from PIL import Image
 
-from idam.neu.dataset import read_voc_boxes
-from idam.neu.metadata import CLASS_NAMES, CLASS_ZH
+from idam.neu.dataset import SUBSETS, read_voc_boxes
+from idam.neu.metadata import CLASS_NAMES, CLASS_ZH, IMAGE_SIZE
 from idam.plotting import use_chinese_font
 
 
@@ -33,7 +33,7 @@ def box_table(split: pd.DataFrame) -> pd.DataFrame:
 
 def split_counts(split: pd.DataFrame) -> pd.DataFrame:
     """各缺陷类别在 train/val/test 中的图片数。"""
-    counts = split.groupby(["defect_class", "subset"]).size().unstack()[["train", "val", "test"]]
+    counts = split.groupby(["defect_class", "subset"]).size().unstack()[list(SUBSETS)]
     counts = counts.reindex(CLASS_NAMES)
     counts["合计"] = counts.sum(axis=1)
     counts.index = [f"{CLASS_ZH[c]}（{c}）" for c in counts.index]
@@ -85,7 +85,7 @@ def plot_class_distribution(split: pd.DataFrame, boxes: pd.DataFrame) -> Figure:
     zh = [CLASS_ZH[c] for c in CLASS_NAMES]
     fig, (ax_img, ax_box, ax_per) = plt.subplots(1, 3, figsize=(15, 4))
 
-    counts = split.groupby(["defect_class", "subset"]).size().unstack().reindex(CLASS_NAMES)[["train", "val", "test"]]
+    counts = split.groupby(["defect_class", "subset"]).size().unstack().reindex(CLASS_NAMES)[list(SUBSETS)]
     bottom = None
     for subset in counts.columns:
         ax_img.bar(zh, counts[subset], bottom=bottom, label=subset)
@@ -117,7 +117,7 @@ def plot_box_sizes(boxes: pd.DataFrame) -> Figure:
     ax_wh.set(title="标注框宽高（像素）", xlabel="宽", ylabel="高", xlim=(0, 205), ylim=(0, 205))
     ax_wh.legend(markerscale=2, fontsize=8)
 
-    groups = [boxes.loc[boxes["defect_class"] == c, "area"] / 200**2 for c in CLASS_NAMES]
+    groups = [boxes.loc[boxes["defect_class"] == c, "area"] / IMAGE_SIZE**2 for c in CLASS_NAMES]
     ax_area.boxplot(groups, tick_labels=zh)
     ax_area.set(title="框面积 / 图像面积", ylabel="比例")
 
@@ -137,7 +137,7 @@ def box_size_summary(boxes: pd.DataFrame) -> pd.DataFrame:
         "含该类的图平均框数": g.size() / g["image_id"].nunique(),
         "宽中位数": g["width"].median(),
         "高中位数": g["height"].median(),
-        "面积占比中位数": g["area"].median() / 200**2,
+        "面积占比中位数": g["area"].median() / IMAGE_SIZE**2,
         "宽高比中位数": g["aspect_ratio"].median(),
     }).reindex(CLASS_NAMES)
     summary.index = [CLASS_ZH[c] for c in summary.index]
