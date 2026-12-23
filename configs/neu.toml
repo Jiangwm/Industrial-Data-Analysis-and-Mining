@@ -1,0 +1,18 @@
+# NEU 数据配置。相对路径以项目根目录为基准。
+cls_dir = "datasets/NEU-DET/NEU-CLS"
+det_dir = "datasets/NEU-DET/NEU-DET"
+results_dir = "results/neu"
+
+# CLS 与 DET 共用的分层划分：train / val / test = 7 : 1.5 : 1.5
+split_seed = 42
+
+# NEU-CLS 分类微调（ResNet-18、EfficientNet-B0 使用相同超参数，ImageNet 预训练权重）
+[classifier]
+models = ["resnet18", "efficientnet_b0"]
+epochs = 30
+batch_size = 32
+lr = 1e-4            # AdamW，固定学习率；学习率调度对比见工单 #10
+weight_decay = 1e-4
+num_workers = 0      # 图片已读入内存，Windows 下单进程加载即可
+seed = 42
+amp = true           # GPU 上使用混合精度

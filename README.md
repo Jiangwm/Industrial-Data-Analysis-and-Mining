@@ -14,8 +14,10 @@ Industrial-Data-Analysis-and-Mining/
 ├── requirements.txt           # Python 依赖环境
 ├── pyproject.toml             # 项目包 idam 与 pytest 配置
 ├── idam/                      # 项目源码包（可复用逻辑）
-│   └── bearing/               # XJTU-SY：元数据、快照特征表、划分方案、包络谱、导出命令
-├── configs/                   # 配置文件（如 bearing.toml：数据目录、划分方案）
+│   ├── bearing/               # XJTU-SY：元数据、快照特征表、划分方案、包络谱、导出命令
+│   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练命令、探索绘图
+├── configs/                   # 配置文件（bearing.toml、neu.toml：数据目录、划分方案、训练超参数）
+├── notebooks/                 # 探索分析 notebook（只调用 idam 中的函数）
 ├── tests/                     # pytest 测试，测试数据在临时目录中生成
 ├── results/                   # 特征表、模型、指标与图表输出（已在 .gitignore 中忽略）
 ├── docs/                      # 数据集元数据说明与建模实操指南（纳入 Git 管理）
@@ -38,8 +40,16 @@ conda run -n agents python -m pytest
 
 # 导出轴承快照特征表到 results/bearing/snapshot_features_<划分方案>.csv
 conda run -n agents python -m idam.bearing.export_features
+
+# 导出 NEU 共用划分表到 results/neu/split.csv
+conda run -n agents python -m idam.neu.export_split
+
+# 在 NEU-CLS 上微调 ResNet-18 与 EfficientNet-B0（GPU），结果写入 results/neu/cls/
+conda run -n agents python -m idam.neu.train_classifier
+conda run -n agents python -m idam.neu.train_classifier --model resnet18 --epochs 5   # 只跑一个模型
 ```
 
+- NEU 数据探索见 `notebooks/neu_eda.ipynb`，图片同时保存到 `docs/report/figures/neu/`。
 - 划分方案在 `configs/bearing.toml` 的 `split` 中设置：只有工况 1 数据时用 `within_bearing_time`（同轴承内训练 20%~55%、测试 55%~70%）；补齐工况 2、3 后改为 `fixed_bearing`（ADR-0001 固定轴承划分）。也可用 `--split` 临时覆盖。
 - 若 `conda run` 在打印中文输出时报 `UnicodeEncodeError: 'gbk'`，加上 `--no-capture-output`，如 `conda run --no-capture-output -n agents python -m pytest`。
 

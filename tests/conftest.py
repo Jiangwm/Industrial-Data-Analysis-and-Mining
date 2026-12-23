@@ -43,3 +43,53 @@ def write_bearing(data_root: Path) -> Callable[..., Path]:
         return bearing_dir
 
     return write
+
+
+@pytest.fixture
+def neu_root(tmp_path: Path) -> Path:
+    root = tmp_path / "NEU"
+    (root / "NEU-CLS").mkdir(parents=True)
+    (root / "NEU-DET" / "IMAGES").mkdir(parents=True)
+    (root / "NEU-DET" / "ANNOTATIONS").mkdir(parents=True)
+    return root
+
+
+VOC_TEMPLATE = """<annotation>
+\t<folder>xx</folder>
+\t<filename>{stem}.jpg</filename>
+\t<size><width>200</width><height>200</height><depth>1</depth></size>
+{objects}</annotation>
+"""
+VOC_OBJECT = """\t<object>
+\t\t<name>{name}</name>
+\t\t<bndbox><xmin>{x1}</xmin><ymin>{y1}</ymin><xmax>{x2}</xmax><ymax>{y2}</ymax></bndbox>
+\t</object>
+"""
+
+
+@pytest.fixture
+def write_neu(neu_root: Path) -> Callable[..., Path]:
+    """生成合成 NEU 数据：每类 n 张 CLS 灰度 .bmp 和同编号的 DET .jpg + VOC .xml。
+
+    CLS 文件名为 <缩写>_<编号>.bmp，DET 为 <全称>_<编号>.jpg/.xml，与真实数据一致。
+    每张 DET 图默认 1 个框 (1, 1, 100, 50)，类别同文件名。
+    """
+    from PIL import Image
+
+    from idam.neu.metadata import DEFECT_CLASSES
+
+    def write(n_per_class: int = 20, classes=None) -> Path:
+        classes = DEFECT_CLASSES if classes is None else classes
+        for defect in classes:
+            for number in range(1, n_per_class + 1):
+                gray = Image.new("L", (16, 16), color=number % 256)
+                gray.save(neu_root / "NEU-CLS" / f"{defect.cls_prefix}_{number}.bmp")
+                stem = f"{defect.name}_{number}"
+                gray.convert("RGB").save(neu_root / "NEU-DET" / "IMAGES" / f"{stem}.jpg")
+                obj = VOC_OBJECT.format(name=defect.name, x1=1, y1=1, x2=100, y2=50)
+                (neu_root / "NEU-DET" / "ANNOTATIONS" / f"{stem}.xml").write_text(
+                    VOC_TEMPLATE.format(stem=stem, objects=obj), encoding="utf-8"
+                )
+        return neu_root
+
+    return write
