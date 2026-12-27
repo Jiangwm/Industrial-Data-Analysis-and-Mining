@@ -56,19 +56,14 @@ def get_split_scheme(name: str) -> SplitScheme:
         raise KeyError(f"未知的划分方案 {name!r}，可选：{', '.join(SPLIT_SCHEMES)}") from None
 
 
-def build_split_table(
-    data_root: str | Path, scheme: SplitScheme, test_progress: tuple[float, float] | None = None
-) -> pd.DataFrame:
-    """按划分方案生成训练、测试快照特征表并纵向拼接，subset 列取 "train" 或 "test"。
-
-    test_progress 覆盖方案的测试寿命进度区间，例如剩余寿命任务在 55%~100% 上评估。
-    """
+def build_split_table(data_root: str | Path, scheme: SplitScheme) -> pd.DataFrame:
+    """按划分方案生成训练、测试快照特征表并纵向拼接，subset 列取 "train" 或 "test"。"""
     # 训练、测试一起检查目录，缺任一轴承都在提取特征前报错
     check_bearing_data(data_root, dict.fromkeys(scheme.train_bearings + scheme.test_bearings))
     train = build_snapshot_table(
         data_root, scheme.train_bearings, scheme.train_progress, max_snapshots=scheme.train_max_snapshots
     )
-    test = build_snapshot_table(data_root, scheme.test_bearings, test_progress or scheme.test_progress)
+    test = build_snapshot_table(data_root, scheme.test_bearings, scheme.test_progress)
     return pd.concat(
         [train.assign(subset="train"), test.assign(subset="test")],
         ignore_index=True,

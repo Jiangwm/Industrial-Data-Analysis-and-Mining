@@ -29,10 +29,13 @@ C = 1.0
 gamma = "scale"
 random_state = 42
 
-# 剩余寿命回归（idam.bearing.train_rul）：训练为划分方案的 train 子集，标签为归一化剩余寿命；
-# 测试取 test 轴承从测试起点到 100% 寿命进度的全部快照，在 eval_intervals 的每个 (lo, hi] 上评估
+# 剩余寿命回归（idam.bearing.train_rul，见 docs/adr/0002-rul-training-window.md）：标签为归一化剩余寿命。
+# 训练取训练轴承 train_progress 内的快照（每个轴承最多 200 个），测试取测试轴承从 eval_intervals 最小起点
+# 到最大终点的全部快照，在每个 (lo, hi] 上评估。训练窗口须覆盖测试区间：树模型只能输出训练标签范围内的值。
+# 训练与测试窗口重叠且测试轴承也是训练轴承（within_bearing_time）时自动按轴承留一
 [rul]
 models = ["random_forest", "gbr"]
+train_progress = [0.20, 1.0]  # 缺省时取划分方案的训练窗口（20%~55%）
 eval_intervals = [[0.55, 0.70], [0.55, 1.0]]
 quantiles = [0.1, 0.9]       # 剩余寿命区间的下、上分位数
 

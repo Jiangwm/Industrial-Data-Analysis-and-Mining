@@ -23,17 +23,21 @@ from idam.config import load_config, project_path
 DEFAULT_CONFIG = "configs/bearing.toml"
 
 
+def new_preprocessor(settings: dict, baselines: pd.DataFrame) -> FeaturePreprocessor:
+    """按 [preprocessor] 配置构造未拟合的预处理器。"""
+    return FeaturePreprocessor(
+        corr_threshold=settings["corr_threshold"],
+        pca_variance=settings["pca_variance"] if settings["pca"] else None,
+        baselines=baselines if settings["baseline_normalize"] else None,
+    )
+
+
 def fit_preprocessor(data_root: Path, scheme: SplitScheme, settings: dict) -> tuple[FeaturePreprocessor, pd.DataFrame]:
     """返回 (拟合好的预处理器, 健康基线)。"""
     table = build_split_table(data_root, scheme)
     bearing_ids = list(dict.fromkeys(scheme.train_bearings + scheme.test_bearings))
     baselines = compute_health_baselines(data_root, bearing_ids)
-    preprocessor = FeaturePreprocessor(
-        corr_threshold=settings["corr_threshold"],
-        pca_variance=settings["pca_variance"] if settings["pca"] else None,
-        baselines=baselines if settings["baseline_normalize"] else None,
-    )
-    preprocessor.fit(table[table["subset"] == "train"])
+    preprocessor = new_preprocessor(settings, baselines).fit(table[table["subset"] == "train"])
     return preprocessor, baselines
 
 

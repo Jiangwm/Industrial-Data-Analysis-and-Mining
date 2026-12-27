@@ -55,18 +55,6 @@ def test_split_table_marks_subsets_without_overlap(data_root, write_bearing):
     assert bearing_1_1[bearing_1_1["subset"] == "test"]["snapshot_index"].tolist() == list(range(68, 87))
 
 
-def test_split_table_test_progress_can_be_overridden(data_root, write_bearing):
-    for bearing_id in CONDITION_1:
-        write_bearing(bearing_id)
-
-    # 剩余寿命任务在测试轴承 55%~100% 上评估，训练部分不变
-    table = build_split_table(data_root, get_split_scheme("within_bearing_time"), test_progress=(0.55, 1.0))
-
-    bearing_1_1 = table[table["bearing_id"] == "Bearing1_1"]
-    assert bearing_1_1[bearing_1_1["subset"] == "train"]["snapshot_index"].tolist() == list(range(25, 68))
-    assert bearing_1_1[bearing_1_1["subset"] == "test"]["snapshot_index"].tolist() == list(range(68, 124))
-
-
 def test_fixed_split_on_condition_1_only_data_is_reported(data_root, write_bearing):
     for bearing_id in CONDITION_1:
         write_bearing(bearing_id)

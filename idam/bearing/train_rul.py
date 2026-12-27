@@ -1,21 +1,28 @@
-"""训练随机森林 / GBR 剩余寿命回归，并在多个寿命进度区间上评估。
+"""训练随机森林 / GBR 剩余寿命回归，并在多个寿命进度区间上评估（见 docs/adr/0002-rul-training-window.md）。
 
 用法（在项目根目录）：
     conda run -n agents python -m idam.bearing.train_rul
     conda run -n agents python -m idam.bearing.train_rul --model gbr --split fixed_bearing
+    # 对照：训练窗口取分类所用的 20%~55%，结果写到另一个目录
+    conda run -n agents python -m idam.bearing.train_rul --train-progress 0.2 0.55 --results-dir results/bearing/train_20_55
 
-训练数据为划分方案的 train 子集（训练轴承 20%~55% 寿命进度），标签为归一化剩余寿命；
-测试数据为 test 轴承在 [rul] eval_intervals 覆盖范围（默认 55%~100%）内的全部快照。
-特征预处理器沿用 results/bearing/preprocessor_<split>.joblib，不存在时先拟合并保存。
+训练数据为划分方案的训练轴承在 [rul] train_progress 内的快照（每个轴承最多 200 个），标签为归一化
+剩余寿命；测试数据为测试轴承在 [rul] eval_intervals 覆盖范围（默认 55%~100%）内的全部快照。
+训练窗口与测试窗口重叠、且测试轴承也是训练轴承时（同轴承按时间划分），按轴承留一：每个测试轴承
+一折，用其余训练轴承训练。每折在自己的训练快照上重新拟合特征预处理器（[preprocessor] 配置）。
 每个模型输出到 <results_dir>/rul/<split>/<模型>/：
-    model.joblib       RulPredictor（含预处理器与健康基线），用 RulPredictor.load 加载
-    metrics.json       各区间的 RMSE、MAE、PHM Score、区间覆盖率，及分轴承指标
+    model.joblib 或 model_<轴承>.joblib
+                       RulPredictor（含预处理器与健康基线）；按轴承留一时每折一个文件，
+                       诊断某轴承时用 predictor_path 找到没见过它的那一折
+    metrics.json       各区间的 RMSE、MAE、PHM Score、区间覆盖率，分轴承指标，各折训练信息
     predictions.csv    每个测试快照的真实与预测剩余寿命（分钟）及区间
     rul_curves.png     测试轴承预测与真实剩余寿命随时间的对比曲线
 各模型各区间的指标汇总到 <results_dir>/rul/<split>/summary.csv。
 """
 
 import argparse
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -28,9 +35,9 @@ from matplotlib.figure import Figure
 import numpy as np
 import pandas as pd
 
-from idam.bearing.fit_preprocessor import load_or_fit
+from idam.bearing.fit_preprocessor import new_preprocessor
 from idam.bearing.metadata import FAILURE_LOCATION_ZH, get_bearing
-from idam.bearing.preprocessing import FeaturePreprocessor
+from idam.bearing.preprocessing import FeaturePreprocessor, compute_health_baselines
 from idam.bearing.rul import DEFAULT_QUANTILES, MODELS, RulPredictor, interval_label, rul_metrics
 from idam.bearing.splits import SPLIT_SCHEMES, SplitScheme, build_split_table, get_split_scheme
 from idam.config import load_config, project_path
@@ -38,21 +45,48 @@ from idam.plotting import use_chinese_font
 
 DEFAULT_CONFIG = "configs/bearing.toml"
 ID_COLUMNS = ["bearing_id", "snapshot_index", "life_progress", "rul_min", "rul_norm"]
+SINGLE_MODEL_FILE = "model.joblib"
 
 
-def evaluation_progress(scheme: SplitScheme, intervals: list[list[float]]) -> tuple[float, float]:
-    """测试快照的寿命进度范围：覆盖全部评估区间。训练与测试轴承相同时，不得与训练窗口重叠。"""
-    lo, hi = min(i[0] for i in intervals), max(i[1] for i in intervals)
-    if set(scheme.train_bearings) & set(scheme.test_bearings) and lo < scheme.train_progress[1]:
-        raise ValueError(
-            f"划分方案 {scheme.name} 的训练与测试轴承有重叠，评估区间起点 {lo:g} "
-            f"不能早于训练窗口终点 {scheme.train_progress[1]:g}"
-        )
-    return lo, hi
+def _model_file(held_out: str | None) -> str:
+    return SINGLE_MODEL_FILE if held_out is None else f"model_{held_out}.joblib"
 
 
+@dataclass(frozen=True)
+class Fold:
+    """用 train_bearings 训练一个模型，预测 test_bearings。held_out 为按轴承留一时留出的轴承。"""
 
-def plot_rul_curves(predictions: pd.DataFrame, intervals: list[list[float]], quantiles: list[float], title: str) -> Figure:
+    train_bearings: tuple[str, ...]
+    test_bearings: tuple[str, ...]
+    held_out: str | None = None
+
+    @property
+    def model_file(self) -> str:
+        return _model_file(self.held_out)
+
+
+def plan_folds(scheme: SplitScheme, train_progress: Sequence[float], test_progress: Sequence[float]) -> list[Fold]:
+    """训练与测试窗口 (lo, hi] 不重叠，或训练、测试轴承不相交时，只训练一个模型；否则按轴承留一，
+    保证任何测试快照都不出现在预测它的模型的训练集中。"""
+    windows_overlap = train_progress[0] < test_progress[1] and test_progress[0] < train_progress[1]
+    if not (windows_overlap and set(scheme.train_bearings) & set(scheme.test_bearings)):
+        return [Fold(scheme.train_bearings, scheme.test_bearings)]
+    folds = []
+    for bearing_id in scheme.test_bearings:
+        train = tuple(b for b in scheme.train_bearings if b != bearing_id)
+        if not train:
+            raise ValueError(f"留出 {bearing_id} 后没有训练轴承")
+        folds.append(Fold(train, (bearing_id,), held_out=bearing_id))
+    return folds
+
+
+def predictor_path(model_dir: Path, bearing_id: str) -> Path:
+    """诊断 bearing_id 时应加载的模型：按轴承留一训练时为留出它的那一折，否则为 model.joblib。"""
+    fold_file = model_dir / _model_file(bearing_id)
+    return fold_file if fold_file.exists() else model_dir / SINGLE_MODEL_FILE
+
+
+def plot_rul_curves(predictions: pd.DataFrame, intervals: list[list[float]], quantiles: Sequence[float], title: str) -> Figure:
     """每个测试轴承一个子图：横轴为已运行时间（分钟），画真实与预测剩余寿命及预测区间。"""
     use_chinese_font()
     bearings = list(dict.fromkeys(predictions["bearing_id"]))
@@ -61,12 +95,12 @@ def plot_rul_curves(predictions: pd.DataFrame, intervals: list[list[float]], qua
     fig, axes = plt.subplots(nrows, ncols, figsize=(5 * ncols, 3.8 * nrows), squeeze=False)
     band = f"预测区间（{quantiles[0]:g}~{quantiles[1]:g} 分位数）"
     for ax, bearing_id in zip(axes.flat, bearings):
-        g = predictions[predictions["bearing_id"] == bearing_id].sort_values("snapshot_index")
+        rows = predictions[predictions["bearing_id"] == bearing_id].sort_values("snapshot_index")
         bearing = get_bearing(bearing_id)
-        t = g["snapshot_index"]
-        ax.fill_between(t, g["rul_lower_min"], g["rul_upper_min"], color="tab:orange", alpha=0.25, label=band)
-        ax.plot(t, g["rul_min"], color="black", lw=2, label="真实剩余寿命")
-        ax.plot(t, g["rul_pred_min"], color="tab:orange", lw=1.5, marker=".", ms=4, label="预测剩余寿命")
+        elapsed = rows["snapshot_index"]
+        ax.fill_between(elapsed, rows["rul_lower_min"], rows["rul_upper_min"], color="tab:orange", alpha=0.25, label=band)
+        ax.plot(elapsed, rows["rul_min"], color="black", lw=2, label="真实剩余寿命")
+        ax.plot(elapsed, rows["rul_pred_min"], color="tab:orange", lw=1.5, marker=".", ms=4, label="预测剩余寿命")
         # 标出各评估区间的右端点（不含 100%），区分 55%~70% 与之后的部分
         for hi in sorted({i[1] for i in intervals if i[1] < 1.0}):
             ax.axvline(hi * bearing.lifetime_min, color="gray", ls="--", lw=1)
@@ -86,42 +120,63 @@ def plot_rul_curves(predictions: pd.DataFrame, intervals: list[list[float]], qua
     return fig
 
 
+def _rmse(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.sqrt(np.mean((np.asarray(a) - np.asarray(b)) ** 2)))
+
+
 def train_one(
-    name: str, preprocessor: FeaturePreprocessor, train: pd.DataFrame, test: pd.DataFrame,
+    name: str, folds: list[tuple[Fold, FeaturePreprocessor]], train: pd.DataFrame, test: pd.DataFrame,
     rul_cfg: dict, out_dir: Path,
 ) -> dict:
-    """训练一个模型并写出全部结果，out_dir 为 <results_dir>/rul/<划分方案>/<模型>。"""
+    """按各折训练一个模型并写出全部结果，out_dir 为 <results_dir>/rul/<划分方案>/<模型>。"""
     out_dir.mkdir(parents=True, exist_ok=True)
-    intervals, quantiles = rul_cfg["eval_intervals"], rul_cfg.get("quantiles", DEFAULT_QUANTILES)
+    for stale in out_dir.glob("model*.joblib"):  # 换了训练方式后，旧的单模型或分折模型不能再被 predictor_path 找到
+        stale.unlink()
+    intervals = rul_cfg["eval_intervals"]
+    quantiles = rul_cfg.get("quantiles", DEFAULT_QUANTILES)
     params = rul_cfg.get(name, {})
-    predictor = RulPredictor.create(name, preprocessor, params, quantiles).fit(train)
 
-    predictions = pd.concat([test[ID_COLUMNS], predictor.predict(test)], axis=1)
+    parts, fold_info = [], []
+    for fold, preprocessor in folds:
+        fold_train = train[train["bearing_id"].isin(fold.train_bearings)]
+        fold_test = test[test["bearing_id"].isin(fold.test_bearings)]
+        predictor = RulPredictor.create(name, preprocessor, params, quantiles).fit(fold_train)
+        predictor.save(out_dir / fold.model_file)
+        parts.append(pd.concat([fold_test[ID_COLUMNS], predictor.predict(fold_test)], axis=1))
+        fold_info.append({
+            "model_file": fold.model_file,
+            "train_bearings": list(fold.train_bearings),
+            "test_bearings": list(fold.test_bearings),
+            "n_train": len(fold_train),
+            "train_rul_norm_range": [float(fold_train["rul_norm"].min()), float(fold_train["rul_norm"].max())],
+            "train_rmse_norm": _rmse(predictor.predict(fold_train)["rul_norm_pred"], fold_train["rul_norm"]),
+            "preprocessor_outputs": preprocessor.output_names,
+        })
+    predictions = pd.concat(parts)
     predictions.to_csv(out_dir / "predictions.csv", index=False)
 
-    train_pred = predictor.predict(train)["rul_norm_pred"].to_numpy()
+    leave_one_out = folds[0][0].held_out is not None
     metrics = {
         "model": name,
         "split": out_dir.parent.name,
-        "n_train": len(train),
-        "n_test": len(test),
-        "train_rul_norm_range": [float(train["rul_norm"].min()), float(train["rul_norm"].max())],
-        "train_rmse_norm": float(np.sqrt(np.mean((train_pred - train["rul_norm"].to_numpy()) ** 2))),
+        "evaluation": "leave_one_bearing_out" if leave_one_out else "single_model",
+        "train_progress": list(rul_cfg["train_progress"]),
+        "n_test": len(predictions),
         "test_rul_norm_pred_range": [float(predictions["rul_norm_pred"].min()), float(predictions["rul_norm_pred"].max())],
-        "quantiles": quantiles,
+        "quantiles": list(quantiles),
         "intervals": rul_metrics(predictions, intervals),
+        "folds": fold_info,
         "params": params,
-        "preprocessor_outputs": preprocessor.output_names,
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
-    predictor.save(out_dir / "model.joblib")
 
-    fig = plot_rul_curves(predictions, intervals, quantiles, f"{name} 测试轴承剩余寿命预测（{out_dir.parent.name}）")
+    how = "按轴承留一" if leave_one_out else "单模型"
+    fig = plot_rul_curves(predictions, intervals, quantiles, f"{name} 测试轴承剩余寿命预测（{out_dir.parent.name}，{how}）")
     fig.savefig(out_dir / "rul_curves.png", dpi=150)
     plt.close(fig)
 
-    print(f"[{name}] 训练 {len(train)} 个快照（归一化剩余寿命 {metrics['train_rul_norm_range'][0]:.2f}~"
-          f"{metrics['train_rul_norm_range'][1]:.2f}，训练 RMSE {metrics['train_rmse_norm']:.3f}），测试 {len(test)} 个")
+    print(f"[{name}] {how}，{len(folds)} 个模型，每个训练 {min(f['n_train'] for f in fold_info)}~"
+          f"{max(f['n_train'] for f in fold_info)} 个快照；测试 {len(predictions)} 个快照")
     for label, m in metrics["intervals"].items():
         print(f"  {label}：n={m['n']}，RMSE {m['rmse']:.1f} min，MAE {m['mae']:.1f} min，"
               f"PHM Score {m['phm_score']:.3g}，区间覆盖率 {m['interval_coverage']:.2f}")
@@ -144,24 +199,39 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", default=DEFAULT_CONFIG, help=f"配置文件（默认 {DEFAULT_CONFIG}）")
     parser.add_argument("--split", choices=sorted(SPLIT_SCHEMES), help="划分方案，覆盖配置中的 split")
     parser.add_argument("--model", choices=MODELS, action="append", help="要训练的模型，可重复；默认取配置")
+    parser.add_argument("--train-progress", nargs=2, type=float, metavar=("LO", "HI"),
+                        help="训练寿命进度区间，覆盖 [rul] train_progress，如 0.2 0.55")
+    parser.add_argument("--results-dir", help="输出目录，覆盖配置中的 results_dir（对照实验时避免覆盖主结果）")
     args = parser.parse_args(argv)
     config = load_config(args.config)
-    rul_cfg = config["rul"]
     scheme = get_split_scheme(args.split or config["split"])
+    rul_cfg = {"train_progress": scheme.train_progress} | config["rul"]
+    if args.train_progress:
+        rul_cfg["train_progress"] = args.train_progress
+    intervals = rul_cfg["eval_intervals"]
+    train_progress = tuple(rul_cfg["train_progress"])
+    test_progress = (min(i[0] for i in intervals), max(i[1] for i in intervals))
+    data_root = project_path(config["data_root"])
 
     try:
-        progress = evaluation_progress(scheme, rul_cfg["eval_intervals"])
-        table = build_split_table(project_path(config["data_root"]), scheme, test_progress=progress)
-        preprocessor = load_or_fit(config, scheme)
+        folds = plan_folds(scheme, train_progress, test_progress)
+        rul_scheme = replace(scheme, train_progress=train_progress, test_progress=test_progress)
+        table = build_split_table(data_root, rul_scheme)
+        baselines = compute_health_baselines(data_root, dict.fromkeys(scheme.train_bearings + scheme.test_bearings))
     except (FileNotFoundError, ValueError) as e:
         raise SystemExit(f"错误：{e}") from None
 
-    print(f"划分方案：{scheme.name}，测试寿命进度 {interval_label(progress)}，"
-          f"评估区间 {', '.join(interval_label(i) for i in rul_cfg['eval_intervals'])}")
-    split_dir = project_path(config["results_dir"]) / "rul" / scheme.name
+    print(f"划分方案：{scheme.name}，训练寿命进度 {interval_label(train_progress)}，测试 {interval_label(test_progress)}，"
+          f"评估区间 {', '.join(interval_label(i) for i in intervals)}")
     train, test = table[table["subset"] == "train"], table[table["subset"] == "test"]
+    # 每折的预处理器只在该折训练快照上拟合，各模型共用
+    fitted = [
+        (fold, new_preprocessor(config["preprocessor"], baselines).fit(train[train["bearing_id"].isin(fold.train_bearings)]))
+        for fold in folds
+    ]
+    split_dir = project_path(args.results_dir or config["results_dir"]) / "rul" / scheme.name
     for name in args.model or rul_cfg["models"]:
-        train_one(name, preprocessor, train, test, rul_cfg, split_dir / name)
+        train_one(name, fitted, train, test, rul_cfg, split_dir / name)
     print(pd.read_csv(write_summary(split_dir)).round(3).to_string(index=False))
 
 
