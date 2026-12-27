@@ -40,10 +40,11 @@ from idam.bearing.splits import SPLIT_SCHEMES, get_split_scheme
 from idam.bearing.train_classifier import write_results, write_summary
 from idam.config import load_config, project_path
 from idam.plotting import plot_training_curves
-from idam.training import Logger, run_epoch, set_seed
+from idam.training import Logger, fit, resolve_device, set_seed
 
 DEFAULT_CONFIG = "configs/bearing.toml"
 SUBSETS = ("train", "val", "test")
+CLASS_WEIGHTS = ("balanced", "none")  # [cnn] class_weight 的可选值
 
 
 def _snapshot_accuracy(clf: CnnFailureLocationClassifier, signals: list[np.ndarray], rows: pd.DataFrame) -> float:
@@ -51,8 +52,17 @@ def _snapshot_accuracy(clf: CnnFailureLocationClassifier, signals: list[np.ndarr
     return float((pred == rows["failure_location"].to_numpy()).mean())
 
 
-def _class_weights(y: np.ndarray, n_classes: int) -> np.ndarray:
-    """与 scikit-learn 的 class_weight="balanced" 相同：n / (类别数 × 该类片段数)。"""
+def check_class_weight(mode: str) -> str:
+    """[cnn] class_weight 只能取 CLASS_WEIGHTS 中的值，拼错时报 ValueError，避免悄悄关掉类别加权。"""
+    if mode not in CLASS_WEIGHTS:
+        raise ValueError(f"[cnn] class_weight 应为 {' 或 '.join(map(repr, CLASS_WEIGHTS))}，实际为 {mode!r}")
+    return mode
+
+
+def class_weights(mode: str, y: np.ndarray, n_classes: int) -> np.ndarray | None:
+    """交叉熵的类别权重。"balanced" 与 scikit-learn 相同：n / (类别数 × 该类片段数)；"none" 不加权，返回 None。"""
+    if check_class_weight(mode) == "none":
+        return None
     counts = np.bincount(y, minlength=n_classes)
     return len(y) / (n_classes * counts)
 
@@ -90,11 +100,10 @@ def train_cnn(
         for s, ds in datasets.items()
     }
     y_train = datasets["train"].tensors[1].numpy()
-    weights = _class_weights(y_train, len(classes)) if cfg.get("class_weight") == "balanced" else None
+    weights = class_weights(cfg["class_weight"], y_train, len(classes))
     criterion = nn.CrossEntropyLoss(weight=None if weights is None else torch.tensor(weights, dtype=torch.float32, device=device))
     optimizer = torch.optim.AdamW(clf.network.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg["epochs"])
-    scaler = torch.amp.GradScaler(device.type, enabled=amp)
 
     n_seg = {s: len(ds) for s, ds in datasets.items()}
     log(f"[{MODEL_NAME}] 设备 {device}（AMP={amp}），类别 {classes}，"
@@ -104,25 +113,13 @@ def train_cnn(
     if weights is not None:
         log(f"[{MODEL_NAME}] 类别权重 " + "，".join(f"{c} {w:.3f}" for c, w in zip(classes, weights)))
 
-    history, best_key, best_epoch = [], None, 0
-    for epoch in range(1, cfg["epochs"] + 1):
-        start = time.perf_counter()
-        lr = optimizer.param_groups[0]["lr"]
-        train_loss, train_acc, _, _ = run_epoch(clf.network, loaders["train"], criterion, device, optimizer, scaler, amp)
-        val_loss, val_acc, _, _ = run_epoch(clf.network, loaders["val"], criterion, device, amp=amp)
-        scheduler.step()
-        seconds = time.perf_counter() - start
-        history.append({"epoch": epoch, "train_loss": train_loss, "train_acc": train_acc,
-                        "val_loss": val_loss, "val_acc": val_acc, "lr": lr, "seconds": seconds})
-        key = (val_acc, -val_loss)
-        improved = best_key is None or key > best_key
-        if improved:
-            best_key, best_epoch = key, epoch
-            clf.info = {"epoch": epoch, "split": out_dir.parent.name, "val_acc": val_acc, "val_loss": val_loss}
-            clf.save(out_dir / "best.pt")
-        log(f"[{MODEL_NAME}] epoch {epoch:2d}  train loss {train_loss:.4f} acc {train_acc:.4f}  "
-            f"val loss {val_loss:.4f} acc {val_acc:.4f}  {seconds:.1f}s{'  *' if improved else ''}")
-    history = pd.DataFrame(history)
+    def save_best(epoch: int, val_acc: float, val_loss: float) -> None:
+        clf.info = {"epoch": epoch, "split": out_dir.parent.name, "val_acc": val_acc, "val_loss": val_loss}
+        clf.save(out_dir / "best.pt")
+
+    result = fit(MODEL_NAME, clf.network, loaders, criterion, optimizer, cfg["epochs"], device, log, save_best,
+                 scheduler=scheduler, amp=amp)
+    history, best_epoch = result.history, result.best_epoch
     history.to_csv(out_dir / "history.csv", index=False)
 
     best = CnnFailureLocationClassifier.load(out_dir / "best.pt", device)
@@ -141,10 +138,11 @@ def train_cnn(
         "classes": list(best.classes),
         "class_weights": None if weights is None else [float(w) for w in weights],
         "best_epoch": best_epoch,
-        "best_val_segment_acc": best_key[0],
-        "best_val_loss": -best_key[1],
+        "best_val_segment_acc": result.best_val_acc,
+        "best_val_loss": result.best_val_loss,
         "train_seconds": float(history["seconds"].sum()),
         "device": str(device),
+        "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
         "params": cfg,
     }
     metrics = write_results(MODEL_NAME, test_rows, pred, extra, bin_width, out_dir)
@@ -167,8 +165,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--epochs", type=int, help="覆盖 [cnn] epochs")
     parser.add_argument("--device", default="cuda", help="训练设备，默认 cuda；没有 GPU 时须显式指定 --device cpu")
     args = parser.parse_args(argv)
-    if args.device.startswith("cuda") and not torch.cuda.is_available():
-        raise SystemExit("错误：未检测到可用的 CUDA GPU。请检查 PyTorch 是否为 CUDA 构建，或用 --device cpu 在 CPU 上训练。")
+    device = resolve_device(args.device)
 
     config = load_config(args.config)
     cfg = dict(config["cnn"])
@@ -178,6 +175,7 @@ def main(argv: list[str] | None = None) -> None:
     data_root = project_path(config["data_root"])
 
     try:
+        check_class_weight(cfg["class_weight"])  # 读取数据前先检查配置
         table = cnn_snapshot_table(data_root, scheme, cfg["val_fraction"])
         baselines = compute_health_baselines(data_root, dict.fromkeys(scheme.train_bearings + scheme.test_bearings))
     except (FileNotFoundError, ValueError) as e:
@@ -187,8 +185,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"划分方案：{scheme.name}，读取 {len(signals)} 个快照的原始信号 {time.perf_counter() - start:.1f} s")
 
     split_dir = project_path(config["results_dir"]) / "cls" / scheme.name
-    train_cnn(table, signals, baselines, cfg, config["classifier"]["accuracy_bin_width"], split_dir / MODEL_NAME,
-              torch.device(args.device))
+    train_cnn(table, signals, baselines, cfg, config["classifier"]["accuracy_bin_width"], split_dir / MODEL_NAME, device)
     print(pd.read_csv(write_summary(split_dir)).round(3).to_string(index=False))
 
 

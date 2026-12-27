@@ -41,7 +41,7 @@ batch_size = 64
 lr = 1e-3                   # AdamW 初始学习率，按余弦退火降到 0
 weight_decay = 1e-4
 dropout = 0.5
-class_weight = "balanced"   # 交叉熵按训练片段的类别频率加权，同 scikit-learn 的 "balanced"
+class_weight = "balanced"   # "balanced"：交叉熵按训练片段的类别频率加权，同 scikit-learn；"none"：不加权；其他取值报错
 amp = true                  # CUDA 混合精度
 seed = 42
 

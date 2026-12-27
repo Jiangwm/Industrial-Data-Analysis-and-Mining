@@ -34,6 +34,23 @@ _BUILDERS: dict[str, Callable[[dict], ClassifierMixin]] = {"random_forest": _ran
 MODELS = tuple(_BUILDERS)
 
 
+def probability_frame(proba: np.ndarray, classes: Sequence[str], index: pd.Index | None = None) -> pd.DataFrame:
+    """各训练类别的概率 → 预测表：failure_location、confidence 与四类失效部位的概率 prob_<类别>。
+
+    proba 的第 j 列为 classes[j] 的概率，classes 之外的失效部位概率记为 0；failure_location 取概率最大的
+    失效部位，confidence 为它的概率。index 为结果的行索引，默认 0 ~ 行数 − 1。
+    FailureLocationClassifier 与 1D-CNN（idam.bearing.cnn）共用，保证两者的输出格式相同。
+    """
+    full = np.zeros((len(proba), len(FAILURE_LOCATIONS)))
+    for j, label in enumerate(classes):
+        full[:, FAILURE_LOCATIONS.index(label)] = proba[:, j]
+    best = full.argmax(axis=1)
+    out = pd.DataFrame(full, columns=[f"prob_{c}" for c in FAILURE_LOCATIONS], index=index)
+    out.insert(0, "confidence", full[np.arange(len(full)), best])
+    out.insert(0, "failure_location", [FAILURE_LOCATIONS[i] for i in best])
+    return out
+
+
 class FailureLocationClassifier:
     """快照特征表 → 失效部位与置信度。预处理器（含健康基线）与 sklearn 模型一起保存。"""
 
@@ -61,14 +78,7 @@ class FailureLocationClassifier:
         训练集中没有出现的类别概率为 0。baselines 用于传入新轴承的健康基线，见 FeaturePreprocessor.prepare。
         """
         proba = self.model.predict_proba(self.preprocessor.transform(table, baselines))
-        full = np.zeros((len(table), len(FAILURE_LOCATIONS)))
-        for j, label in enumerate(self.model.classes_):
-            full[:, FAILURE_LOCATIONS.index(label)] = proba[:, j]
-        best = full.argmax(axis=1)
-        out = pd.DataFrame(full, columns=[f"prob_{c}" for c in FAILURE_LOCATIONS], index=table.index)
-        out.insert(0, "confidence", full[np.arange(len(table)), best])
-        out.insert(0, "failure_location", [FAILURE_LOCATIONS[i] for i in best])
-        return out
+        return probability_frame(proba, self.model.classes_, table.index)
 
     def save(self, path: str | Path) -> Path:
         path = Path(path)

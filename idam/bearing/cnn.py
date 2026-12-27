@@ -12,8 +12,10 @@ import pandas as pd
 import torch
 from torch import nn
 
+from idam.bearing.classifier import probability_frame
 from idam.bearing.dataset import check_bearing_data
 from idam.bearing.metadata import FAILURE_LOCATIONS
+from idam.bearing.preprocessing import combine_baselines, require_baselines
 from idam.bearing.splits import SplitScheme, build_split_table
 
 SEGMENT_LENGTH = 2560  # 0.1 s
@@ -179,12 +181,8 @@ class CnnFailureLocationClassifier:
         例如在线诊断一个新轴承时传入它自己的基线；stride 默认取预测用的 self.stride，训练时可传入更小的步长。
         """
         ids = _as_list(bearing_ids, len(snapshots))
-        table = self.baselines if baselines is None else pd.concat(
-            [self.baselines.drop(index=baselines.index, errors="ignore"), self._check_baselines(baselines)]
-        )
-        missing = sorted(set(ids) - set(table.index))
-        if missing:
-            raise KeyError(f"缺少健康基线：{', '.join(missing)}")
+        table = combine_baselines(self.baselines, None if baselines is None else self._check_baselines(baselines))
+        require_baselines(table, ids)
         rms = table.loc[ids].to_numpy()
         parts = [segment_snapshot(s / r, self.segment_length, stride or self.stride) for s, r in zip(snapshots, rms)]
         snapshot_ids = np.concatenate([np.full(len(p), i) for i, p in enumerate(parts)])
@@ -210,15 +208,7 @@ class CnnFailureLocationClassifier:
         """snapshots 为形状 (点数, 2) 的原始快照（水平、竖直通道），每个快照返回一行：
         failure_location、confidence 与四类失效部位的概率 prob_<类别>。"""
         x, snapshot_ids = self.segments(snapshots, bearing_ids, baselines)
-        voted = vote(self.predict_segments(x), snapshot_ids)
-        full = np.zeros((len(snapshots), len(FAILURE_LOCATIONS)))
-        for j, label in enumerate(self.classes):
-            full[:, FAILURE_LOCATIONS.index(label)] = voted[:, j]
-        best = full.argmax(axis=1)
-        out = pd.DataFrame(full, columns=[f"prob_{c}" for c in FAILURE_LOCATIONS])
-        out.insert(0, "confidence", full[np.arange(len(full)), best])
-        out.insert(0, "failure_location", [FAILURE_LOCATIONS[i] for i in best])
-        return out
+        return probability_frame(vote(self.predict_segments(x), snapshot_ids), self.classes)
 
     def save(self, path: str | Path) -> Path:
         path = Path(path)

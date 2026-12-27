@@ -17,7 +17,6 @@
 import argparse
 import json
 from pathlib import Path
-import time
 
 import matplotlib
 
@@ -36,7 +35,7 @@ from idam.neu.export_split import split_from_config, write_split
 from idam.neu.metadata import CLASS_NAMES, CLASS_ZH
 from idam.neu.models import CLASSIFIERS, build_classifier
 from idam.plotting import plot_confusion_matrix, plot_training_curves
-from idam.training import Logger, run_epoch, set_seed
+from idam.training import Logger, fit, resolve_device, run_epoch, set_seed
 
 DEFAULT_CONFIG = "configs/neu.toml"
 
@@ -61,32 +60,18 @@ def train_one(name: str, split: pd.DataFrame, cfg: dict, out_dir: Path, device: 
     model = build_classifier(name, len(CLASS_NAMES)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     criterion = nn.CrossEntropyLoss()
-    scaler = torch.amp.GradScaler(device.type, enabled=amp)
+
+    def save_best(epoch: int, val_acc: float, val_loss: float) -> None:
+        torch.save(
+            {"model": name, "state_dict": model.state_dict(), "class_names": list(CLASS_NAMES),
+             "input_size": INPUT_SIZE, "epoch": epoch},
+            out_dir / "best.pt",
+        )
 
     log(f"[{name}] 设备 {device}（AMP={amp}），train/val/test = "
         f"{len(datasets['train'])}/{len(datasets['val'])}/{len(datasets['test'])} 张，{cfg['epochs']} epochs")
-    history, best_key, best_epoch = [], None, 0
-    for epoch in range(1, cfg["epochs"] + 1):
-        start = time.perf_counter()
-        train_loss, train_acc, _, _ = run_epoch(model, loaders["train"], criterion, device, optimizer, scaler, amp)
-        val_loss, val_acc, _, _ = run_epoch(model, loaders["val"], criterion, device, amp=amp)
-        seconds = time.perf_counter() - start
-        history.append({
-            "epoch": epoch, "train_loss": train_loss, "train_acc": train_acc,
-            "val_loss": val_loss, "val_acc": val_acc, "lr": optimizer.param_groups[0]["lr"], "seconds": seconds,
-        })
-        key = (val_acc, -val_loss)
-        improved = best_key is None or key > best_key
-        if improved:
-            best_key, best_epoch = key, epoch
-            torch.save(
-                {"model": name, "state_dict": model.state_dict(), "class_names": list(CLASS_NAMES),
-                 "input_size": INPUT_SIZE, "epoch": epoch},
-                out_dir / "best.pt",
-            )
-        log(f"[{name}] epoch {epoch:2d}  train loss {train_loss:.4f} acc {train_acc:.4f}  "
-            f"val loss {val_loss:.4f} acc {val_acc:.4f}  {seconds:.1f}s{'  *' if improved else ''}")
-    history = pd.DataFrame(history)
+    result = fit(name, model, loaders, criterion, optimizer, cfg["epochs"], device, log, save_best, amp=amp)
+    history, best_epoch = result.history, result.best_epoch
     history.to_csv(out_dir / "history.csv", index=False)
 
     checkpoint = torch.load(out_dir / "best.pt", map_location=device)
@@ -97,8 +82,8 @@ def train_one(name: str, split: pd.DataFrame, cfg: dict, out_dir: Path, device: 
     metrics.update({
         "model": name,
         "best_epoch": best_epoch,
-        "best_val_acc": best_key[0],
-        "best_val_loss": -best_key[1],
+        "best_val_acc": result.best_val_acc,
+        "best_val_loss": result.best_val_loss,
         "test_loss": test_loss,
         "crazing_vs_rolled_in_scale": confusion_between(metrics, "crazing", "rolled-in_scale"),
         "misclassified": [
@@ -148,8 +133,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--epochs", type=int, help="覆盖配置中的 epochs")
     parser.add_argument("--device", default="cuda", help="训练设备，默认 cuda；没有 GPU 时须显式指定 --device cpu")
     args = parser.parse_args(argv)
-    if args.device.startswith("cuda") and not torch.cuda.is_available():
-        raise SystemExit("错误：未检测到可用的 CUDA GPU。请检查 PyTorch 是否为 CUDA 构建，或用 --device cpu 在 CPU 上训练。")
+    device = resolve_device(args.device)
 
     config = load_config(args.config)
     cfg = dict(config["classifier"])
@@ -157,7 +141,6 @@ def main(argv: list[str] | None = None) -> None:
         cfg["epochs"] = args.epochs
     model_names = args.model or cfg.pop("models")
     cfg.pop("models", None)
-    device = torch.device(args.device)
 
     try:
         split = split_from_config(config)

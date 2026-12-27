@@ -9,7 +9,7 @@ import torch
 
 from idam.bearing.cnn import CnnFailureLocationClassifier, load_signals
 from idam.bearing.metadata import BEARINGS, FAILURE_LOCATIONS
-from idam.bearing.train_cnn import main
+from idam.bearing.train_cnn import class_weights, main
 
 CONDITION_1 = ("Bearing1_1", "Bearing1_2", "Bearing1_3", "Bearing1_4", "Bearing1_5")
 
@@ -75,6 +75,7 @@ def test_training_run_writes_baseline_format_results_and_a_reloadable_model(conf
     assert (metrics["model"], metrics["split"], metrics["n_samples"]) == ("cnn1d", "within_bearing_time", 93)
     assert (metrics["n_train"], metrics["n_val"]) == (171, 44)
     assert metrics["best_epoch"] in (1, 2)
+    assert (metrics["device"], metrics["device_name"]) == ("cpu", None)  # 只有 CUDA 上才记录 GPU 型号
     assert len(metrics["confusion_matrix"]) == 4
 
     # 与基线相同的逐快照预测格式；保存的最优模型重新加载后给出相同的概率
@@ -101,3 +102,26 @@ def test_training_without_gpu_is_reported(tmp_path, monkeypatch):
 
     with pytest.raises(SystemExit, match="CUDA"):
         main(["--config", str(config)])
+
+
+def test_class_weight_is_either_balanced_or_none():
+    y = np.array([0, 0, 0, 1])
+
+    # balanced 同 scikit-learn：n / (类别数 × 该类片段数)
+    np.testing.assert_allclose(class_weights("balanced", y, 2), [4 / 6, 4 / 2])
+    assert class_weights("none", y, 2) is None
+    with pytest.raises(ValueError, match="'balanced' 或 'none'"):
+        class_weights("balance", y, 2)
+
+
+def test_misspelled_class_weight_is_reported_before_reading_data(tmp_path):
+    # 数据目录为空：如果不先检查配置，报的会是缺少轴承数据
+    config = tmp_path / "bearing.toml"
+    config.write_text(
+        CONFIG.format(data_root=tmp_path.as_posix(), results_dir=tmp_path.as_posix())
+        .replace('class_weight = "balanced"', 'class_weight = "Balanced"'),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit, match="class_weight 应为 'balanced' 或 'none'，实际为 'Balanced'"):
+        main(["--config", str(config), "--device", "cpu"])

@@ -37,14 +37,29 @@ def compute_health_baselines(data_root: str | Path, bearing_ids: Iterable[str]) 
     return table.groupby("bearing_id")[feature_columns(table)].mean()
 
 
+def combine_baselines(saved: pd.DataFrame, extra: pd.DataFrame | None) -> pd.DataFrame:
+    """保存的健康基线 saved 加上调用方传入的 extra，同一轴承两边都有时取 extra；extra 为 None 时返回 saved。
+
+    例如在线诊断一个新轴承时，传入它自己的健康基线。
+    """
+    if extra is None:
+        return saved
+    return pd.concat([saved.drop(index=extra.index, errors="ignore"), extra])
+
+
+def require_baselines(baselines: pd.DataFrame, bearing_ids: Iterable[str]) -> None:
+    """bearing_ids 中有轴承不在 baselines 的行索引里时报 KeyError，列出这些轴承。"""
+    missing = sorted(set(bearing_ids) - set(baselines.index))
+    if missing:
+        raise KeyError(f"缺少健康基线：{', '.join(missing)}")
+
+
 def normalize_by_baseline(table: pd.DataFrame, baselines: pd.DataFrame) -> pd.DataFrame:
     """把特征换成相对健康基线的倍数（均值、偏度类特征为差值），其他列不变。
 
     基线为 0 的特征倍数没有定义，记为 NaN。
     """
-    missing = sorted(set(table["bearing_id"]) - set(baselines.index))
-    if missing:
-        raise KeyError(f"缺少健康基线：{', '.join(missing)}")
+    require_baselines(baselines, table["bearing_id"])
     columns = feature_columns(table)
     base = baselines.loc[table["bearing_id"], columns].to_numpy()
     values = table[columns].to_numpy(dtype=np.float64)
@@ -96,10 +111,7 @@ class FeaturePreprocessor:
             if baselines is not None:
                 raise ValueError("该预处理器未启用健康基线归一化，不应传入 baselines")
             return table
-        combined = self.baselines if baselines is None else pd.concat(
-            [self.baselines.drop(index=baselines.index, errors="ignore"), baselines]
-        )
-        return normalize_by_baseline(table, combined)
+        return normalize_by_baseline(table, combine_baselines(self.baselines, baselines))
 
     def fit(self, table: pd.DataFrame) -> "FeaturePreprocessor":
         table = self.prepare(table)
