@@ -22,9 +22,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from idam.config import project_path
 from idam.neu.metadata import CLASS_NAMES
 
 DEFAULT_START = datetime(2026, 12, 28, 8, 0, 0)
+DEFAULT_INJECTED_CLASS = "scratches"   # 默认注入的缺陷类别（划痕）
 IMAGE_COLUMNS = ("image_id", "defect_class", "det_image")
 
 
@@ -56,7 +58,7 @@ class DefectInjection:
     """在 machine_id 号机台的后半段（轮次 ≥ ⌈R × start_fraction⌉）集中放入 defect_class 的图片，见模块说明。"""
 
     machine_id: int = 3
-    defect_class: str = "scratches"
+    defect_class: str = DEFAULT_INJECTED_CLASS
     start_fraction: float = 0.5
     share: float = 0.6        # 后半段时位中预先放入该类别图片的比例
 
@@ -194,6 +196,19 @@ class ProductionLine:
     @classmethod
     def from_images(cls, images: pd.DataFrame, settings: LineSettings = LineSettings()) -> "ProductionLine":
         return cls(schedule(images, settings), settings)
+
+    @classmethod
+    def from_config(cls, config: Mapping, split: pd.DataFrame | None = None) -> "ProductionLine":
+        """按配置排产（固定种子，每次相同）：图片为共用划分表的测试集，split 默认读 <results_dir>/split.csv，
+        产线设置读自 [quality]。划分表不存在时报 FileNotFoundError。"""
+        if split is None:
+            from idam.neu.export_split import read_split
+
+            path = project_path(config["results_dir"]) / "split.csv"
+            if not path.is_file():
+                raise FileNotFoundError(f"找不到共用划分表 {path}，请先运行 python -m idam.neu.export_split")
+            split = read_split(path)
+        return cls.from_images(line_images(split), LineSettings.from_config(config.get("quality", {})))
 
     @property
     def total(self) -> int:

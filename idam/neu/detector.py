@@ -1,9 +1,9 @@
-"""质检使用的缺陷检测器：输入一张图片，返回检出的框列表（YOLO 实现见工单 #11，接口与测试桩见工单 #14）。
+"""质检使用的缺陷检测器：输入一张图片，返回检出的框列表（YOLO 实现见工单 #11，接口见工单 #14）。
 
 - Detector：检测器接口（Protocol），detect(image) → list[DetectedBox]，按置信度从高到低排列，没有检出时为空列表。
   质检服务（idam.neu.quality）只依赖这个接口。
 - YoloDetector：正式实现，加载 python -m idam.neu.train_detector 生成的 YOLO 权重。
-- ScriptedDetector：测试桩，按图片编号返回预先给定的框，不加载模型、不读图片。
+测试用的桩检测器（ScriptedDetector）在 tests/neu/conftest.py 中。
 
 框的缺陷类别为 idam.neu.metadata.DEFECT_CLASSES 中的 name（如 "rolled-in_scale"），坐标为原图像素坐标。
 
@@ -11,7 +11,7 @@
 YoloDetector.from_config(weights, config["detector"]) 创建检测器，与训练、评估所用的值一致。
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -131,36 +131,3 @@ class YoloDetector:
             for xyxy, p, c in zip(boxes.xyxy.tolist(), boxes.conf.tolist(), boxes.cls.tolist())
         ]
         return sorted(detected, key=lambda b: -b.confidence)
-
-
-def image_id_of(image: str | Path) -> str:
-    """图片路径或图片编号 → 图片编号（文件名主干），如 results/x/scratches_12.jpg → "scratches_12"。"""
-    if not isinstance(image, (str, Path)):
-        raise TypeError(f"ScriptedDetector 只接受图片路径或图片编号，实际为 {type(image).__name__}")
-    return Path(image).stem
-
-
-class ScriptedDetector:
-    """测试桩：按图片编号返回预先给定的框，不加载模型、不读图片。
-
-    Args:
-        boxes: 图片编号 → 该图片的框（DetectedBox）。编号不在其中的图片返回 default。
-        default: 其余图片的框，默认为空（未检出）。
-
-    detect 接受图片路径或图片编号（取文件名主干，如 scratches_12.jpg → scratches_12），返回按置信度从高到低排列的框；
-    calls 依次记下每次收到的图片编号。缺陷类别不是 6 个 NEU 缺陷类别之一时，构造时报 ValueError。
-    """
-
-    def __init__(self, boxes: Mapping[str, Iterable[DetectedBox]] | None = None, default: Iterable[DetectedBox] = ()):
-        self.boxes = {image_id: list(b) for image_id, b in (boxes or {}).items()}
-        self.default = list(default)
-        unknown = sorted({b.defect_class for b in [*self.default, *(x for v in self.boxes.values() for x in v)]}
-                         - set(CLASS_NAMES))
-        if unknown:
-            raise ValueError(f"未知的缺陷类别 {unknown}，应为 {CLASS_NAMES} 之一")
-        self.calls: list[str] = []
-
-    def detect(self, image: str | Path) -> list[DetectedBox]:
-        image_id = image_id_of(image)
-        self.calls.append(image_id)
-        return sorted(self.boxes.get(image_id, self.default), key=lambda b: -b.confidence)

@@ -8,7 +8,6 @@ import pytest
 
 from idam.config import load_config
 from idam.neu.dataset import build_split_table
-from idam.neu.detector import DetectedBox, ScriptedDetector
 from idam.neu.export_split import write_split
 from idam.neu.quality import QualityQueries, QualitySettings
 from idam.neu.quality.cli import main
@@ -61,16 +60,17 @@ def project(tmp_path, write_neu):
     return config, split, results
 
 
-def stub(split: pd.DataFrame) -> ScriptedDetector:
-    """检出 = 图片所属的缺陷类别；龟裂图片未检出。"""
-    test = split[split["subset"] == "test"]
-    return ScriptedDetector({
-        image_id: [] if name == "crazing" else [DetectedBox(name, 0.8, 1, 1, 50, 50)]
-        for image_id, name in zip(test["image_id"], test["defect_class"])
-    })
+@pytest.fixture
+def stub(truth_detector):
+    """划分表 → 测试集图片的桩检测器：检出 = 图片所属的缺陷类别；龟裂图片未检出。"""
+    def make(split: pd.DataFrame):
+        test = split[split["subset"] == "test"]
+        return truth_detector(zip(test["image_id"], test["defect_class"]))
+
+    return make
 
 
-def test_run_writes_the_database_and_the_summary(project, capsys):
+def test_run_writes_the_database_and_the_summary(project, stub, capsys):
     make_config, split, results = project
     config = make_config()
     detector = stub(split)
@@ -97,12 +97,18 @@ def test_run_writes_the_database_and_the_summary(project, capsys):
     assert shares.loc[(2, "second"), "main_detected_share"] == shares.loc[(2, "second"), "true_share"]
     counts = pd.read_csv(out_dir / "machine_counts.csv")
     assert counts["n_main_pieces"].sum() == 18 and len(counts) == 2 * 7
+    assert set(counts.loc[counts["defect_class_zh"] == "未检出", "defect_class"]) == {"none"}
     saved = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
     assert saved["agreement"]["n_without_detection"] == 3 and saved["settings"]["warning_streak"] == 2
+    # 各机台的趋势：每桶 10 个生产间隔（10 分钟），9 件 → 08:00~08:08 落在以最新一件结尾的一桶中
+    assert saved["settings"]["trend_bucket_minutes"] == 10.0
+    trends = {t["machine_id"]: t for t in saved["machine_trends"]}
+    assert set(trends) == {1, 2} and [b["n_pieces"] for b in trends[2]["buckets"]] == [9]
+    assert trends[2]["buckets"][-1]["end_time"] == trends[2]["last_time"] == "2026-12-28 08:08:00"
     assert "缺陷预警" in capsys.readouterr().out
 
 
-def test_run_resumes_and_reset_starts_over(project, capsys):
+def test_run_resumes_and_reset_starts_over(project, stub, capsys):
     make_config, split, results = project
     config = make_config()
     db = results / "quality" / "quality.db"
@@ -114,12 +120,18 @@ def test_run_resumes_and_reset_starts_over(project, capsys):
     assert second == first
 
     reset = stub(split)
-    third = main(["run", "--config", config, "--device", "cpu", "--reset"], detector=reset)
+    third = main(["run", "--config", config, "--device", "cpu", "--reset", "--batch-size", "5"], detector=reset)
     assert len(reset.calls) == 18 and third == first
     assert db.is_file()
 
+    capsys.readouterr()
+    with pytest.raises(SystemExit):   # 参数不合法时在清空数据库之前退出
+        main(["run", "--config", config, "--device", "cpu", "--reset", "--batch-size", "0"], detector=stub(split))
+    assert "--batch-size" in capsys.readouterr().err
+    assert main(["summary", "--config", config]) == first
 
-def test_summary_is_read_only_and_checks_the_schedule(project):
+
+def test_summary_is_read_only_and_checks_the_schedule(project, stub):
     make_config, split, results = project
     config = make_config()
     first = main(["run", "--config", config, "--device", "cpu"], detector=stub(split))
@@ -135,7 +147,7 @@ def test_summary_is_read_only_and_checks_the_schedule(project):
         main(["run", "--config", make_config(seed=4), "--device", "cpu"], detector=stub(split))
 
 
-def test_missing_split_and_database_are_reported(project):
+def test_missing_split_and_database_are_reported(project, stub):
     make_config, split, results = project
     config = make_config()
     with pytest.raises(SystemExit, match="quality run"):
@@ -149,5 +161,6 @@ def test_project_config_quality_section():
     settings = QualitySettings.from_config(load_config("configs/neu.toml")["quality"])
 
     assert (settings.line.n_machines, settings.warning_streak, settings.db_path) == (4, 3, "results/neu/quality/quality.db")
+    assert settings.trend_bucket_minutes == 10.0
     injection = settings.line.injection
     assert (injection.machine_id, injection.defect_class, injection.start_fraction) == (3, "scratches", 0.5)

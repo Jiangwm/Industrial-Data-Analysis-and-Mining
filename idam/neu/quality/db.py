@@ -16,6 +16,8 @@
 2. PRAGMA query_only = ON；
 3. SQLite 授权回调只允许 SELECT、读表、函数与只读 PRAGMA，INSERT、UPDATE、DELETE、建表删表、ATTACH 和改写 PRAGMA
    （如 query_only = OFF）在编译 SQL 时即被拒绝。
+所以文件库有三层，内存库（只在测试中使用）只有后两层。后两层设在连接上，持有底层 sqlite3 连接的 Python 代码可以撤掉
+（set_authorizer(None)）；查询层（QualityQueries）因此不公开引擎，只提供固定的查询方法，见 idam.neu.quality.queries。
 """
 
 from datetime import datetime

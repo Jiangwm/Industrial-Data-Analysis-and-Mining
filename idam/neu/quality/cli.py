@@ -5,7 +5,7 @@
     conda run -n agents python -m idam.neu.quality run --reset    # 清空数据库后从头跑
     conda run -n agents python -m idam.neu.quality summary        # 只读打开数据库，打印并重新写出汇总
 
-设置在 configs/neu.toml 的 [quality]（产线、注入、预警连续件数、每批件数、数据库路径），检测器的阈值取 [detector]，
+设置在 configs/neu.toml 的 [quality]（产线、注入、缺陷预警的连续件数、每批件数、数据库路径），检测器的阈值取 [detector]，
 权重为 <results_dir>/det/<[detector] name>/weights/best.pt。run 结束后与 summary 一样写出汇总，与数据库放在同一目录
 （默认 results/neu/quality/）：
     quality.db                  SQLite 数据库（检测记录、缺陷预警）
@@ -15,12 +15,13 @@
                                 图片所属该类别的件数
     injection_share.csv         各机台前、后半段中注入类别（默认划痕）的占比：按图片所属类别、按检出的主缺陷、按“含该类缺陷”
     warnings.csv                全部缺陷预警
-    summary.json                以上内容与设置、检出与图片类别的一致率
-    quality_line_summary.png    看板图：各机台前、后半段检出主缺陷的构成，以及注入类别占比随件序号的变化
+    summary.json                以上内容与设置、检出与图片类别的一致率，以及各机台按时间分桶的趋势（machine_trend 的全部桶）
+    quality_line_summary.png    看板图：各机台前、后半段检出主缺陷的构成，以及注入类别占比的趋势（与 machine_trend 同一分桶）
 图片所属缺陷类别来自排产（文件名），只用于评估，不在数据库中。
 """
 
 import argparse
+from collections.abc import Mapping
 import json
 from pathlib import Path
 
@@ -34,29 +35,17 @@ import pandas as pd
 from idam.config import load_config, project_path, project_relative
 from idam.neu.detector import Detector
 from idam.neu.metadata import CLASS_NAMES, CLASS_ZH
-from idam.neu.quality.line import ProductionLine, line_images
-from idam.neu.quality.queries import MAX_WARNING_LIMIT, QualityQueries
+from idam.neu.quality.line import DEFAULT_INJECTED_CLASS, ProductionLine
+from idam.neu.quality.queries import MAX_TREND_BUCKETS, MAX_WARNING_LIMIT, NO_DEFECT, QualityQueries
 from idam.neu.quality.service import DEFAULT_CONFIG, QualityService, QualitySettings
 from idam.plotting import use_chinese_font
 
 NO_DEFECT_ZH = "未检出"
 HALF_ZH = {"first": "前半段", "second": "后半段"}
-TREND_BUCKET = 10   # 看板图中占比曲线每桶的件数
 CLASS_COLORS = dict(zip(CLASS_NAMES, ["#4c72b0", "#dd8452", "#55a868", "#8172b3", "#937860", "#c44e52"]))
 
 
 # ---------- 汇总 ----------
-
-
-def read_line(config: dict) -> ProductionLine:
-    """按配置重新排产（与 run 相同，固定种子）。"""
-    from idam.neu.export_split import read_split
-
-    path = project_path(config["results_dir"]) / "split.csv"
-    if not path.is_file():
-        raise FileNotFoundError(f"找不到共用划分表 {path}，请先运行 python -m idam.neu.export_split")
-    settings = QualitySettings.from_config(config.get("quality", {}))
-    return ProductionLine.from_images(line_images(read_split(path)), settings.line)
 
 
 def piece_table(queries: QualityQueries, line: ProductionLine) -> pd.DataFrame:
@@ -91,7 +80,7 @@ def machine_counts(pieces: pd.DataFrame, queries: QualityQueries) -> pd.DataFram
                 "n_true_pieces": int((group["true_class"] == name).sum()),
             })
         rows.append({
-            "machine_id": machine_id, "defect_class": "none", "defect_class_zh": NO_DEFECT_ZH,
+            "machine_id": machine_id, "defect_class": NO_DEFECT, "defect_class_zh": NO_DEFECT_ZH,
             "n_main_pieces": int(group["main_defect"].isna().sum()), "n_pieces_with_class": None, "n_boxes": None,
             "n_true_pieces": None,
         })
@@ -136,10 +125,11 @@ def agreement(pieces: pd.DataFrame) -> dict:
     }
 
 
-def plot_line_summary(pieces: pd.DataFrame, warnings: list[dict], defect_class: str, injected_machine: int | None,
-                      second_half_from: int, warning_streak: int = 3, bucket: int = TREND_BUCKET) -> Figure:
-    """左：各机台前、后半段检出主缺陷的构成（堆叠柱）；右：defect_class 作为主缺陷的占比随件序号的变化
-    （每 bucket 件一个点），注入机台另画图片所属类别的占比，▼ 为该类别缺陷预警的触发件。"""
+def plot_line_summary(pieces: pd.DataFrame, trends: Mapping[int, dict], warnings: list[dict], defect_class: str,
+                      injected_machine: int | None, second_half_from: int, warning_streak: int = 3) -> Figure:
+    """左：各机台前、后半段检出主缺陷的构成（堆叠柱）；右：defect_class 作为主缺陷的占比，取各机台 machine_trend 的
+    全部桶（trends：机台编号 → machine_trend 的输出），点画在桶内件序号的中间；注入机台另画图片所属类别的占比，
+    ▼ 为该类别缺陷预警的触发件。"""
     use_chinese_font()
     fig, (left, right) = plt.subplots(1, 2, figsize=(14, 5.8), gridspec_kw={"width_ratios": [1.15, 1]})
     machines = sorted(pieces["machine_id"].unique())
@@ -169,17 +159,17 @@ def plot_line_summary(pieces: pd.DataFrame, warnings: list[dict], defect_class: 
 
     zh = CLASS_ZH[defect_class]
     for machine_id in machines:
-        group = pieces[pieces["machine_id"] == machine_id].sort_values("machine_seq")
-        keys = (group["machine_seq"] - 1) // bucket
-        detected = (group["main_defect"] == defect_class).groupby(keys).mean()
-        centers = detected.index * bucket + (group.groupby(keys).size().to_numpy() + 1) / 2
+        buckets = [b for b in trends[machine_id]["buckets"] if b["n_pieces"]]
+        centers = [(b["first_piece_seq"] + b["last_piece_seq"]) / 2 for b in buckets]
         highlight = machine_id == injected_machine
-        right.plot(centers, detected.to_numpy(), marker="o", ms=4 if highlight else 3, lw=2.2 if highlight else 1,
-                   color="tab:red" if highlight else None, alpha=1 if highlight else 0.7,
-                   label=f"{machine_id} 号机台（检出）")
+        right.plot(centers, [b["main_defect_share"][defect_class] for b in buckets], marker="o",
+                   ms=4 if highlight else 3, lw=2.2 if highlight else 1, color="tab:red" if highlight else None,
+                   alpha=1 if highlight else 0.7, label=f"{machine_id} 号机台（检出）")
         if highlight:
-            truth = (group["true_class"] == defect_class).groupby(keys).mean()
-            right.plot(centers, truth.to_numpy(), ls="--", color="tab:red", lw=1.2, alpha=0.8,
+            group = pieces[pieces["machine_id"] == machine_id]
+            truth = [((group["machine_seq"].between(b["first_piece_seq"], b["last_piece_seq"]))
+                      & (group["true_class"] == defect_class)).sum() / b["n_pieces"] for b in buckets]
+            right.plot(centers, truth, ls="--", color="tab:red", lw=1.2, alpha=0.8,
                        label=f"{machine_id} 号机台（图片所属类别）")
     right.axvline(second_half_from - 0.5, color="gray", ls=":", lw=1)
     right.text(second_half_from, 1.0, " 后半段", color="gray", fontsize=8, va="top")
@@ -191,8 +181,9 @@ def plot_line_summary(pieces: pd.DataFrame, warnings: list[dict], defect_class: 
                        color="tab:red" if w["machine_id"] == injected_machine else "gray",
                        label=f"{zh}缺陷预警的触发件（红：{injected_machine} 号机台，灰：其他机台）" if not marked else None)
             marked = True
-    right.set(xlabel=f"机台件序号（每 {bucket} 件一个点）", ylabel=f"{zh}作为主缺陷的占比", ylim=(-0.03, 1.1),
-              title=f"{zh}占比随件序号的变化")
+    minutes = trends[machines[0]]["bucket_minutes"]
+    right.set(xlabel=f"机台件序号（每 {minutes:g} 分钟一桶，从各机台最新一件往回分，点在桶内件序号的中间）",
+              ylabel=f"{zh}作为主缺陷的占比", ylim=(-0.03, 1.1), title=f"{zh}占比的趋势（machine_trend）")
     right.grid(alpha=0.3)
     right.legend(fontsize=8, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.14), frameon=False)
     fig.tight_layout()
@@ -202,26 +193,28 @@ def plot_line_summary(pieces: pd.DataFrame, warnings: list[dict], defect_class: 
 def write_summary(config: dict, db: Path, line: ProductionLine | None = None) -> dict:
     """只读打开 db，写出汇总文件（见模块说明）到 db 所在目录，返回 summary.json 的内容。"""
     settings = QualitySettings.from_config(config.get("quality", {}))
-    line = line or read_line(config)
+    line = line or ProductionLine.from_config(config)
     out_dir = db.parent
-    queries = QualityQueries.from_path(db, settings.warning_streak)
+    queries = QualityQueries.from_path(db, settings.warning_streak, settings.trend_bucket_minutes)
     try:
         pieces = piece_table(queries, line)
         warnings = queries.recent_warnings(limit=MAX_WARNING_LIMIT)
         machines = queries.machine_summary()
         totals = queries.defect_counts()
         counts = machine_counts(pieces, queries)
+        trends = {m["machine_id"]: queries.machine_trend(m["machine_id"], last_buckets=MAX_TREND_BUCKETS)
+                  for m in machines["machines"]}
     finally:
         queries.close()
     injection = settings.line.injection
-    defect_class = injection.defect_class if injection is not None else "scratches"
+    defect_class = injection.defect_class if injection is not None else DEFAULT_INJECTED_CLASS
     shares = injection_share(pieces, defect_class)
 
     pieces.to_csv(out_dir / "pieces.csv", index=False)
     counts.to_csv(out_dir / "machine_counts.csv", index=False)
     shares.to_csv(out_dir / "injection_share.csv", index=False)
     pd.DataFrame(warnings["warnings"]).to_csv(out_dir / "warnings.csv", index=False)
-    fig = plot_line_summary(pieces, warnings["warnings"], defect_class,
+    fig = plot_line_summary(pieces, trends, warnings["warnings"], defect_class,
                             injection.machine_id if injection is not None else None, line.second_half_from,
                             settings.warning_streak)
     fig.savefig(out_dir / "quality_line_summary.png", dpi=150)
@@ -230,12 +223,14 @@ def write_summary(config: dict, db: Path, line: ProductionLine | None = None) ->
     summary = {
         "db": project_relative(db),
         "settings": {"line": settings.line.to_dict(), "warning_streak": settings.warning_streak,
-                     "batch_size": settings.batch_size, "detector": {k: config["detector"][k] for k in ("name", "conf", "iou", "imgsz")}},
+                     "batch_size": settings.batch_size, "trend_bucket_minutes": settings.trend_bucket_minutes,
+                     "detector": {k: config["detector"][k] for k in ("name", "conf", "iou", "imgsz")}},
         "n_scheduled": line.total, "n_processed": len(pieces), "second_half_from_piece_seq": line.second_half_from,
         "defect_counts": totals,
         "machines": machines["machines"],
         "warnings": warnings["warnings"], "n_warnings": warnings["total"],
         "injection_share": shares.to_dict(orient="records"),
+        "machine_trends": list(trends.values()),
         "agreement": agreement(pieces),
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -277,8 +272,15 @@ def yolo_detector(config: dict, device: str) -> Detector:
     return YoloDetector.from_config(weights, config["detector"], device=ultralytics_device(resolve_device(device)))
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"应为正整数，实际为 {value}")
+    return value
+
+
 def main(argv: list[str] | None = None, detector: Detector | None = None) -> dict:
-    """detector 只供测试注入（如 ScriptedDetector）；不给出时 run 加载 YOLO。返回 summary.json 的内容。"""
+    """detector 只供测试注入桩检测器；不给出时 run 加载 YOLO。返回 summary.json 的内容。"""
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", default=DEFAULT_CONFIG, help=f"配置文件（默认 {DEFAULT_CONFIG}）")
     common.add_argument("--db", help="数据库路径，默认取 [quality] 的 db_path")
@@ -286,25 +288,23 @@ def main(argv: list[str] | None = None, detector: Detector | None = None) -> dic
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", parents=[common], help="用 YOLO 跑一遍模拟产线，写入检测记录与缺陷预警")
     run.add_argument("--reset", action="store_true", help="先清空数据库，从第 1 件开始")
-    run.add_argument("--batch-size", type=int, help="每批件数，默认取 [quality] 的 batch_size")
+    run.add_argument("--batch-size", type=_positive_int, help="每批件数，默认取 [quality] 的 batch_size")
     run.add_argument("--device", default="cuda", help="推理设备，默认 cuda；没有 GPU 时须显式指定 --device cpu")
     commands.add_parser("summary", parents=[common], help="只读打开数据库，打印各机台统计与缺陷预警并写出汇总")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
-    settings = QualitySettings.from_config(config.get("quality", {}))
-    db = project_path(args.db or settings.db_path)
+    db = project_path(args.db or QualitySettings.from_config(config.get("quality", {})).db_path)
     try:
         if args.command == "run":
-            line = read_line(config)
-            detector = detector or yolo_detector(config, args.device)
-            with QualityService(detector, db, line, warning_streak=settings.warning_streak, reset=args.reset,
-                                batch_size=args.batch_size or settings.batch_size) as service:
+            with QualityService.from_config(config, detector or yolo_detector(config, args.device), db=db,
+                                            reset=args.reset) as service:
+                line = service.line
                 start = line.position
                 print(f"{line.total} 件，{line.n_machines} 个机台；"
                       + (f"从第 {start + 1} 件续跑" if start else "从第 1 件开始") + f"，数据库 {db}")
                 while not line.done:
-                    result = service.process_next_batch()
+                    result = service.process_next_batch(args.batch_size)
                     for w in result.new_warnings:
                         print(f"  缺陷预警：{w.triggered_at:%H:%M:%S} {w.machine_id} 号机台 {CLASS_ZH[w.defect_class]}"
                               f"（件号 {w.first_piece_id}~{w.last_piece_id}）")
