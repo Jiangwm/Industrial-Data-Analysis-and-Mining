@@ -56,14 +56,18 @@ def get_split_scheme(name: str) -> SplitScheme:
         raise KeyError(f"未知的划分方案 {name!r}，可选：{', '.join(SPLIT_SCHEMES)}") from None
 
 
-def build_split_table(data_root: str | Path, scheme: SplitScheme) -> pd.DataFrame:
-    """按划分方案生成训练、测试快照特征表并纵向拼接，subset 列取 "train" 或 "test"。"""
+def build_split_table(data_root: str | Path, scheme: SplitScheme, with_features: bool = True) -> pd.DataFrame:
+    """按划分方案生成训练、测试快照特征表并纵向拼接，subset 列取 "train" 或 "test"。
+
+    with_features=False 时只返回快照的标签列，不提取特征（见 build_snapshot_table）。
+    """
     # 训练、测试一起检查目录，缺任一轴承都在提取特征前报错
     check_bearing_data(data_root, dict.fromkeys(scheme.train_bearings + scheme.test_bearings))
     train = build_snapshot_table(
-        data_root, scheme.train_bearings, scheme.train_progress, max_snapshots=scheme.train_max_snapshots
+        data_root, scheme.train_bearings, scheme.train_progress, max_snapshots=scheme.train_max_snapshots,
+        with_features=with_features,
     )
-    test = build_snapshot_table(data_root, scheme.test_bearings, scheme.test_progress)
+    test = build_snapshot_table(data_root, scheme.test_bearings, scheme.test_progress, with_features=with_features)
     return pd.concat(
         [train.assign(subset="train"), test.assign(subset="test")],
         ignore_index=True,

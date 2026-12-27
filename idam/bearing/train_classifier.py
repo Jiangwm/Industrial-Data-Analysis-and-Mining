@@ -12,7 +12,7 @@
     predictions.csv              每个测试快照的预测失效部位、置信度与各类概率
     accuracy_over_progress.csv   测试快照按寿命进度分箱的准确率
     confusion_matrix.png、accuracy_over_progress.png
-所有模型训练完后汇总到 <results_dir>/cls/<split>/summary.csv。
+所有模型训练完后，把该目录下全部模型（含 idam.bearing.train_cnn 训练的 cnn1d）汇总到 <results_dir>/cls/<split>/summary.csv。
 """
 
 import argparse
@@ -54,13 +54,17 @@ def plot_accuracy_over_progress(curve: pd.DataFrame, title: str) -> Figure:
     return fig
 
 
-def train_one(name: str, preprocessor: FeaturePreprocessor, table: pd.DataFrame, classifier_cfg: dict, out_dir: Path) -> dict:
-    """训练一个模型并写出全部结果；out_dir 为 <results_dir>/cls/<划分方案>/<模型>。"""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    train, test = table[table["subset"] == "train"], table[table["subset"] == "test"]
-    clf = FailureLocationClassifier.create(name, preprocessor, classifier_cfg.get(name, {})).fit(train)
+def write_results(
+    name: str, test: pd.DataFrame, pred: pd.DataFrame, extra: dict, bin_width: float, out_dir: Path
+) -> dict:
+    """写出一个失效部位分类模型的测试结果并返回 metrics；随机森林 / SVM 与 1D-CNN 共用，保证格式一致。
 
-    pred = clf.predict(test)
+    test 为测试快照（含 bearing_id、snapshot_index、life_progress、failure_location），pred 为与之同索引的
+    预测（failure_location、confidence、prob_<类别>）。extra 写入 metrics.json，须含 write_summary 读取的
+    n_train、train_accuracy。out_dir 为 <results_dir>/cls/<划分方案>/<模型>，写出 predictions.csv、
+    metrics.json、accuracy_over_progress.csv、confusion_matrix.png、accuracy_over_progress.png。
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
     predictions = pd.concat(
         [test[["bearing_id", "snapshot_index", "life_progress", "failure_location"]].rename(
             columns={"failure_location": "true_location"}), pred.rename(columns={"failure_location": "pred_location"})],
@@ -73,29 +77,19 @@ def train_one(name: str, preprocessor: FeaturePreprocessor, table: pd.DataFrame,
     metrics = classification_metrics(
         predictions["true_location"].map(index).tolist(), predictions["pred_location"].map(index).tolist(), FAILURE_LOCATIONS
     )
-    train_pred = clf.predict(train)["failure_location"]
     per_bearing = predictions.groupby("bearing_id").agg(
         true_location=("true_location", "first"), n=("correct", "size"),
         accuracy=("correct", "mean"), mean_confidence=("confidence", "mean"),
         most_predicted=("pred_location", lambda s: s.value_counts().idxmax()),
     )
     lo, hi = predictions["life_progress"].min(), predictions["life_progress"].max()
-    width = classifier_cfg["accuracy_bin_width"]
-    edges = np.round(np.arange(np.floor(lo / width) * width, hi + width, width), 6)
+    edges = np.round(np.arange(np.floor(lo / bin_width) * bin_width, hi + bin_width, bin_width), 6)
     curve = accuracy_over_progress(predictions, edges)
     curve.to_csv(out_dir / "accuracy_over_progress.csv", index=False)
 
-    metrics.update({
-        "model": name,
-        "split": out_dir.parent.name,
-        "n_train": len(train),
-        "train_accuracy": float((train_pred.to_numpy() == train["failure_location"].to_numpy()).mean()),
-        "per_bearing": per_bearing.reset_index().to_dict(orient="records"),
-        "params": classifier_cfg.get(name, {}),
-        "preprocessor_outputs": preprocessor.output_names,
-    })
+    metrics.update({"model": name, "split": out_dir.parent.name, **extra,
+                    "per_bearing": per_bearing.reset_index().to_dict(orient="records")})
     (out_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
-    clf.save(out_dir / "model.joblib")
 
     zh = [FAILURE_LOCATION_ZH[c] for c in FAILURE_LOCATIONS]
     figures = {
@@ -108,10 +102,29 @@ def train_one(name: str, preprocessor: FeaturePreprocessor, table: pd.DataFrame,
         fig.savefig(out_dir / filename, dpi=150)
         plt.close(fig)
 
-    print(f"[{name}] 训练 {len(train)} 个快照（训练集准确率 {metrics['train_accuracy']:.3f}），"
-          f"测试 {len(test)} 个：Accuracy {metrics['accuracy']:.3f}，Macro-F1 {metrics['macro_f1']:.3f}"
+    print(f"[{name}] 测试 {len(test)} 个快照：Accuracy {metrics['accuracy']:.3f}，Macro-F1 {metrics['macro_f1']:.3f}"
           f"（{', '.join(metrics['macro_f1_classes'])}）")
     print(per_bearing.round(3).to_string())
+    return metrics
+
+
+def train_one(name: str, preprocessor: FeaturePreprocessor, table: pd.DataFrame, classifier_cfg: dict, out_dir: Path) -> dict:
+    """训练一个模型并写出全部结果；out_dir 为 <results_dir>/cls/<划分方案>/<模型>。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    train, test = table[table["subset"] == "train"], table[table["subset"] == "test"]
+    clf = FailureLocationClassifier.create(name, preprocessor, classifier_cfg.get(name, {})).fit(train)
+
+    train_pred = clf.predict(train)["failure_location"]
+    train_accuracy = float((train_pred.to_numpy() == train["failure_location"].to_numpy()).mean())
+    print(f"[{name}] 训练 {len(train)} 个快照，训练集准确率 {train_accuracy:.3f}")
+    extra = {
+        "n_train": len(train),
+        "train_accuracy": train_accuracy,
+        "params": classifier_cfg.get(name, {}),
+        "preprocessor_outputs": preprocessor.output_names,
+    }
+    metrics = write_results(name, test, clf.predict(test), extra, classifier_cfg["accuracy_bin_width"], out_dir)
+    clf.save(out_dir / "model.joblib")
     return metrics
 
 

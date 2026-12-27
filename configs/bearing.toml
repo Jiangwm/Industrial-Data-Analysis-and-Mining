@@ -29,6 +29,22 @@ C = 1.0
 gamma = "scale"
 random_state = 42
 
+# 1D-CNN 失效部位分类（idam.bearing.train_cnn）：快照与 [classifier] 相同（split 的 train / test 子集），
+# 每个快照两通道先除以所属轴承健康基线的 RMS，再切成原始片段；准确率曲线分箱沿用 [classifier] accuracy_bin_width
+[cnn]
+segment_length = 2560       # 每个片段 2560 点（0.1 s），输入为 2 × 2560
+train_stride = 1280         # 训练片段步长：相邻片段重叠一半，每个快照 24 段
+predict_stride = 2560       # 预测（含验证、测试）片段步长：不重叠，每个快照 12 段，快照内对各段 softmax 概率取平均
+val_fraction = 0.2          # 每个训练轴承训练窗口中最晚的 20% 快照作验证集，只用于选最优 epoch
+epochs = 40
+batch_size = 64
+lr = 1e-3                   # AdamW 初始学习率，按余弦退火降到 0
+weight_decay = 1e-4
+dropout = 0.5
+class_weight = "balanced"   # 交叉熵按训练片段的类别频率加权，同 scikit-learn 的 "balanced"
+amp = true                  # CUDA 混合精度
+seed = 42
+
 # 剩余寿命回归（idam.bearing.train_rul，见 docs/adr/0002-rul-training-window.md）：标签为归一化剩余寿命。
 # 训练取训练轴承 train_progress 内的快照（每个轴承最多 200 个），测试取测试轴承从 eval_intervals 最小起点
 # 到最大终点的全部快照，在每个 (lo, hi] 上评估。训练窗口须覆盖测试区间：随机森林的输出不低于训练标签下限，

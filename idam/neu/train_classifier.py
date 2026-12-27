@@ -17,14 +17,12 @@
 import argparse
 import json
 from pathlib import Path
-import random
 import time
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import numpy as np
 import pandas as pd
 import torch
 from torch import nn
@@ -38,51 +36,9 @@ from idam.neu.export_split import split_from_config, write_split
 from idam.neu.metadata import CLASS_NAMES, CLASS_ZH
 from idam.neu.models import CLASSIFIERS, build_classifier
 from idam.plotting import plot_confusion_matrix, plot_training_curves
+from idam.training import Logger, run_epoch, set_seed
 
 DEFAULT_CONFIG = "configs/neu.toml"
-
-
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-
-
-class Logger:
-    def __init__(self, path: Path):
-        self.file = open(path, "w", encoding="utf-8")
-
-    def __call__(self, message: str) -> None:
-        print(message, flush=True)
-        self.file.write(message + "\n")
-        self.file.flush()
-
-    def close(self) -> None:
-        self.file.close()
-
-
-def run_epoch(model, loader, criterion, device, optimizer=None, scaler=None, amp=False):
-    """训练（传入 optimizer）或评估一个 epoch，返回 (平均损失, 准确率, 真实标签, 预测标签)。"""
-    training = optimizer is not None
-    model.train(training)
-    total_loss, labels, preds = 0.0, [], []
-    with torch.set_grad_enabled(training):
-        for images, targets in loader:
-            images, targets = images.to(device, non_blocking=True), targets.to(device, non_blocking=True)
-            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp):
-                logits = model(images)
-                loss = criterion(logits, targets)
-            if training:
-                optimizer.zero_grad(set_to_none=True)
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            total_loss += loss.item() * len(targets)
-            labels += targets.tolist()
-            preds += logits.argmax(1).tolist()
-    accuracy = float(np.mean(np.asarray(labels) == np.asarray(preds)))
-    return total_loss / len(labels), accuracy, labels, preds
 
 
 def train_one(name: str, split: pd.DataFrame, cfg: dict, out_dir: Path, device: torch.device) -> dict:

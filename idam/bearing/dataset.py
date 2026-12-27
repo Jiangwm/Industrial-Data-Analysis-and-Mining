@@ -64,7 +64,7 @@ def _indices_in_progress(lifetime: int, progress: tuple[float, float]) -> range:
     return range(max(first, 1), min(last, lifetime) + 1)
 
 
-def _snapshot_row(bearing: Bearing, index: int, path: Path) -> dict:
+def _snapshot_row(bearing: Bearing, index: int, path: Path, with_features: bool = True) -> dict:
     n = bearing.lifetime_min
     row = {
         "bearing_id": bearing.bearing_id,
@@ -75,6 +75,8 @@ def _snapshot_row(bearing: Bearing, index: int, path: Path) -> dict:
         "rul_min": n - index,
         "rul_norm": (n - index) / n,
     }
+    if not with_features:
+        return row
     data = _load_snapshot(path)
     for col, channel in enumerate(CHANNELS):
         for name, value in channel_features(data[:, col], FS).items():
@@ -106,6 +108,7 @@ def build_snapshot_table(
     bearing_ids: Iterable[str],
     progress: tuple[float, float],
     max_snapshots: int | None = None,
+    with_features: bool = True,
 ) -> pd.DataFrame:
     """生成快照特征表，每行一个快照。
 
@@ -114,6 +117,7 @@ def build_snapshot_table(
         bearing_ids: 轴承编号，如 ["Bearing1_1", "Bearing1_2"]。
         progress: 寿命进度区间 (lo, hi]，取值 0~1；第 i 个快照的寿命进度为 i / 总寿命。
         max_snapshots: 每个轴承最多保留的快照数，超过时在区间内等间隔抽取；None 表示不限。
+        with_features: False 时不读取信号、不提取特征，只返回快照的标签列（如 1D-CNN 自己读取原始信号）。
 
     Returns:
         列依次为 bearing_id、condition、snapshot_index、life_progress、failure_location、
@@ -132,5 +136,5 @@ def build_snapshot_table(
     rows = []
     for bearing, paths in zip(bearings, snapshot_paths):
         selected = _evenly_spaced(_indices_in_progress(bearing.lifetime_min, progress), max_snapshots)
-        rows.extend(_snapshot_row(bearing, index, paths[index]) for index in selected)
+        rows.extend(_snapshot_row(bearing, index, paths[index], with_features) for index in selected)
     return pd.DataFrame(rows)

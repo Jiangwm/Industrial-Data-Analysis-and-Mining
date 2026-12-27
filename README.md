@@ -47,6 +47,9 @@ conda run -n agents python -m idam.bearing.fit_preprocessor
 # 训练随机森林 / SVM 失效部位分类基线，结果写入 results/bearing/cls/<划分方案>/
 conda run -n agents python -m idam.bearing.train_classifier
 
+# 在原始双通道波形上训练 1D-CNN 失效部位分类器（GPU），结果写入 results/bearing/cls/<划分方案>/cnn1d/，并更新同目录的 summary.csv
+conda run -n agents python -m idam.bearing.train_cnn
+
 # 训练随机森林 / GBR 剩余寿命回归，结果写入 results/bearing/rul/<划分方案>/
 conda run -n agents python -m idam.bearing.train_rul
 
