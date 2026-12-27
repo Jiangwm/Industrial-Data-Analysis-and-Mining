@@ -15,6 +15,7 @@ from idam.agents.diagnosis_report import (
     render_report_markdown,
     report_messages,
     template_text,
+    text_findings,
 )
 from idam.agents.grounding import ungrounded_numbers
 from idam.bearing.diagnosis import FIELD_LABELS_ZH
@@ -76,14 +77,56 @@ def test_wrong_numbers_from_the_llm_never_reach_the_report(triggered):
     doc = build_report_document(triggered, "```json\n" + json.dumps(wrong, ensure_ascii=False) + "\n```")
     assert doc.data == triggered.to_dict()  # 数据字段全部来自诊断服务
     assert set(doc.corrections["overridden"]) == {"rul_pred_min", "failure_location", "risk_level", "anomaly_score"}
-    assert doc.corrections["rejected_numbers"] == {"summary": ["999"], "actions": ["24"]}
+    assert doc.corrections["rejected"] == {
+        "summary": {"number": ["999"], "rul": ["999 分钟"], "location": ["保持架"], "missing_location": []},
+        "actions": {"number": ["24"], "duration": ["24 小时"]},
+    }
     assert doc.text_source == {"summary": SOURCE_TEMPLATE, "basis": SOURCE_LLM, "actions": SOURCE_TEMPLATE}
     template = template_text(triggered)
     assert doc.summary == template["summary"] and doc.actions == template["actions"]
     markdown = render_report_markdown(doc)
     assert "999" not in markdown and "24 小时" not in markdown
+    assert "保持架" not in doc.summary + doc.basis + "".join(doc.actions)  # 表格中的各类概率仍列出保持架
     assert any("不一致" in n for n in doc.notes)
     assert ungrounded_numbers(markdown, [triggered.to_dict()]) == []
+    assert "corrections" not in doc.to_dict()  # 被拒绝的输出（可能含失效部位）不进入固定字段 JSON
+
+
+# 审查中发现以前会被采用的文字（第 100 个快照已触发：外圈，置信度 97.2%，剩余寿命 53.7 [18.5, 125.8] 分钟，风险高）
+REJECTED_TRIGGERED_TEXT = [
+    "剩余寿命约 1 小时，需尽快更换轴承。",
+    "剩余寿命约 2 小时，需尽快更换轴承。",
+    "建议在 48 小时内安排停机检查。",
+    "建议 3 天内更换轴承。",
+    "失效部位为外圈，置信度 100%。",
+    "剩余寿命估计 125.8 分钟。",
+    "失效部位为内圈而非外圈，风险等级为低，设备正常。",
+    "约两小时后失效，置信度百分之九十七。",
+]
+
+
+@pytest.mark.parametrize("text", REJECTED_TRIGGERED_TEXT)
+def test_converted_or_contradicting_text_falls_back_to_the_template(triggered, text):
+    llm_text = dict(GOOD_TEXT, basis=text)
+    doc = build_report_document(triggered, json.dumps(llm_text, ensure_ascii=False))
+    assert doc.text_source == {"summary": SOURCE_LLM, "basis": SOURCE_TEMPLATE, "actions": SOURCE_LLM}, text
+    assert doc.basis == template_text(triggered)["basis"]
+    assert any("“判断依据”不可用" in n for n in doc.notes)
+
+
+def test_normal_report_saying_it_triggered_falls_back_to_the_template(normal):
+    text = {"summary": "已触发预测，请立即停机。", "basis": "异常分数未超过阈值。", "actions": ["继续监测。"]}
+    doc = build_report_document(normal, json.dumps(text, ensure_ascii=False))
+    assert doc.text_source == {"summary": SOURCE_TEMPLATE, "basis": SOURCE_LLM, "actions": SOURCE_LLM}
+    assert "停机" not in render_report_markdown(doc) and "已触发预测" not in doc.summary
+
+
+@pytest.mark.parametrize("k", [5, 12, 20, 32, 40, 60, 100])  # 正常、偶发异常、已触发（中、高风险）
+def test_template_text_passes_its_own_checks(fake_service, k):
+    report = fake_service.diagnose("Bearing1_3", k)
+    for name, value in template_text(report).items():
+        text = "\n".join(value) if isinstance(value, list) else value
+        assert text_findings(name, text, report) == [], (k, name)
 
 
 def test_generate_report_with_a_fake_llm_returning_fenced_json(triggered):
@@ -157,8 +200,8 @@ def test_occasional_anomaly_is_reported_as_watch(fake_service):
     assert "偶发异常（未触发预测）" in render_report_markdown(doc)
 
 
-def test_report_prompt_carries_the_diagnosis_json(triggered):
-    system, human = report_messages(triggered)
-    assert "只输出一个 JSON 对象" in system.content and "summary" in system.content
+def test_report_prompt_carries_the_diagnosis_json_without_life_progress(triggered):
+    _, human = report_messages(triggered)
     data = json.loads(human.content.split("\n", 1)[1])
     assert data["rul_pred_min"] == round(triggered.rul_pred_min, 4) and data["failure_location_zh"] == "外圈"
+    assert "life_progress" not in data  # 寿命进度可反推总寿命，不交给大模型

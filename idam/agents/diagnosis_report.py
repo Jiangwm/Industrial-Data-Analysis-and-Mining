@@ -3,13 +3,14 @@
 固定字段（ReportDocument.to_dict()）：
 - 数据字段：DiagnosisReport 的全部字段（REPORT_FIELDS）与 status。一律由代码从诊断服务的 DiagnosisReport 填入；
   大模型输出中若也带了这些字段，忽略其值，与诊断服务不一致时在 notes 中记录。
-- 文字字段：summary（结论摘要）、basis（判断依据说明）、actions（处置建议列表），由大模型撰写。
-  文字中出现的每个数字都要能在诊断服务的输出中找到来源（idam.agents.grounding）；未触发预测时文字中不能出现失效部位名称。
-  不满足、或大模型输出不是合法 JSON、调用失败、没有配置大模型时，该字段改用模板文字（template_text），并在 notes 中说明。
-所以渲染出的报告中，所有数字都来自诊断服务。
+- 文字字段：summary（结论摘要）、basis（判断依据说明）、actions（处置建议列表），由大模型撰写，逐个用
+  idam.agents.grounding.check_text 检查：每个数字都要能在诊断服务的输出中找到来源（百分数只对比例字段），不能有
+  分钟以外的时长和汉字写的数量；失效部位、风险等级、剩余寿命估计与触发状态的说法不能与诊断服务矛盾；
+  已触发时结论必须写明失效部位。不满足、或大模型输出不是合法 JSON、调用失败、没有配置大模型时，
+  该字段改用模板文字（template_text），并在 notes 中说明。
+所以渲染出的报告中，所有数字都来自诊断服务；文字的检查是关键词规则，限度见 grounding 的说明。
 """
 
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 import re
@@ -25,24 +26,26 @@ from idam.agents.diagnosis_payload import (
     status_of,
     to_json,
 )
-from idam.agents.grounding import ungrounded_numbers
+from idam.agents.grounding import Facts, Finding, check_text, rounds_to
 from idam.bearing.diagnosis import FIELD_LABELS_ZH, REPORT_FIELDS, RISK_LEVEL_ZH, DiagnosisReport, DiagnosisSettings
-from idam.bearing.metadata import FAILURE_LOCATION_ZH, FAILURE_LOCATIONS
+from idam.bearing.metadata import FAILURE_LOCATION_ZH
+from idam.llm import message_text
 
 TEXT_FIELDS = ("summary", "basis", "actions")
 REPORT_JSON_FIELDS = (*REPORT_FIELDS, "status", *TEXT_FIELDS)
 TEXT_LABELS_ZH = {"summary": "结论", "basis": "判断依据", "actions": "处置建议"}
 SOURCE_LLM, SOURCE_TEMPLATE = "llm", "template"
+KIND_MISSING_LOCATION = "missing_location"
 
 REPORT_SYSTEM_PROMPT = """你是轴承诊断智能体中撰写诊断报告的模块。输入是诊断服务对一个轴承截至某个快照的诊断数据（诊断报告的数据字段，JSON）。
 只输出一个 JSON 对象，不要输出其他文字。字段固定为：
 {"summary": "结论摘要，1~2 句", "basis": "判断依据说明，2~4 句", "actions": ["处置建议", "..."]}
 
 要求：
-1. 数字只能照抄输入中的数值，可以四舍五入（如 0.9971 写成 99.7%，172.3256 写成 172.3）；不要换算单位、相减求差、估算，不要写输入中没有的数字（处置建议里不要写具体的小时数、天数、周期）。
-2. triggered 为 false 时：说明设备正常（is_anomalous 为 true 时说明是偶发异常、尚未触发预测、继续观察）；不写任何失效部位名称（外圈、内圈、保持架、复合故障），也不写剩余寿命。
-3. triggered 为 true 时：summary 写明失效部位、置信度、剩余寿命估计与区间（分钟）、风险等级；basis 结合关键特征相对健康基线的倍数和命中的故障特征频率说明依据；possibly_harmonic_of 不为空时说明该峰可能只是 FTF 的倍频，仅凭包络谱分不清。
-4. 处置建议按风险等级给出 2~3 条：低：继续监测；中：缩短巡检间隔、准备备件、安排计划停机检查；高：尽快停机检查或更换轴承。
+1. 数字只能照抄输入中的数值，可以四舍五入（如 0.8734 写成 87.3%，12.3456 写成 12.3）；只有置信度、概率这类比例写成百分数。数字一律用阿拉伯数字。不要换算单位、相减求差、估算，不要写输入中没有的数字；时长只用分钟，不要写小时、天、周（处置建议里也不要写具体的时间、周期）。
+2. triggered 为 false 时：说明设备正常（is_anomalous 为 true 时说明是偶发异常、尚未触发预测、继续观察）；不写任何失效部位名称（外圈、内圈、保持架、复合故障），不写剩余寿命，不写“停机”。
+3. triggered 为 true 时：summary 写明失效部位、置信度、剩余寿命估计（rul_pred_min）与区间（分钟）、风险等级；basis 结合关键特征相对健康基线的倍数和命中的故障特征频率说明依据；possibly_harmonic_of 不为空时说明该峰可能只是 FTF 的倍频，仅凭包络谱分不清。只写 failure_location_zh 这一个失效部位名称，不要提其他失效部位（也不要写“不是某某”）。
+4. 风险等级只写 risk_level_zh，不要复述其他风险等级的判断规则。处置建议按风险等级给出 2~3 条：低：继续监测；中：缩短巡检间隔、准备备件、安排计划停机检查；高：尽快停机检查或更换轴承。
 5. 使用这些术语：轴承、快照、异常、失效部位、剩余寿命、健康基线、诊断报告；不要用“故障类型”“RUL 值”“报警”等说法。"""
 
 
@@ -57,14 +60,16 @@ class ReportDocument:
     actions: list[str]
     text_source: dict[str, str] = field(default_factory=dict)  # 文字字段 → llm / template
     notes: list[str] = field(default_factory=list)              # 渲染进报告的说明（不含具体数字与失效部位名称）
-    # 被改正或拒绝的大模型输出：{"overridden": {字段: 大模型给出的值}, "rejected_numbers": {文字字段: [数字]}}，不渲染
+    # 被改正或拒绝的大模型输出，只供开发者排查（验收记录的 JSON），不在报告与诊断页中显示，也不在 to_dict() 中：
+    # {"overridden": {字段: 大模型给出的值}, "rejected": {文字字段: {问题类别: [文字中的片段]}}}
+    # 其中可能有失效部位取值或名称，未触发预测时也是
     corrections: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        """固定字段的 JSON（REPORT_JSON_FIELDS），另附 text_source、notes 与 corrections。"""
+        """固定字段的 JSON（REPORT_JSON_FIELDS），另附 text_source 与 notes；不含 corrections。"""
         return self.data | {
             "status": self.status, "summary": self.summary, "basis": self.basis, "actions": list(self.actions),
-            "text_source": dict(self.text_source), "notes": list(self.notes), "corrections": dict(self.corrections),
+            "text_source": dict(self.text_source), "notes": list(self.notes),
         }
 
 
@@ -170,20 +175,17 @@ def _same_value(given, expected) -> bool:
     if isinstance(expected, bool) or isinstance(given, bool):
         return given == expected
     if isinstance(expected, (int, float)) and isinstance(given, (int, float)):
-        return abs(float(given) - float(expected)) <= 0.5 * 10 ** -_decimals_of(given) + 1e-9
+        return rounds_to(given, _decimals_of(given), expected)
     return given == expected
 
 
-def _text_problem(name: str, text: str, report: DiagnosisReport, sources: list) -> tuple[str, list[str]] | None:
-    """文字不可用的原因（不含具体数字与失效部位名称，便于直接写进报告）与没有来源的数字。"""
-    bad = ungrounded_numbers(text, sources)
-    if bad:
-        return "出现了诊断服务没有给出的数字", bad
-    if not report.triggered and any(FAILURE_LOCATION_ZH[c] in text for c in FAILURE_LOCATIONS):
-        return "在未触发预测时写了失效部位名称", []
+def text_findings(name: str, text: str, report: DiagnosisReport, settings: DiagnosisSettings = DiagnosisSettings()) -> list[Finding]:
+    """一个文字字段的问题（grounding.check_text，来源为诊断服务的输出与规则）；已触发时结论还必须写明失效部位。"""
+    sources = [diagnosis_payload(report, settings), rules_payload(settings)]
+    findings = check_text(text, sources, [Facts.of(report)])
     if report.triggered and name == "summary" and FAILURE_LOCATION_ZH[report.failure_location] not in text:
-        return "没有写明诊断服务给出的失效部位", []
-    return None
+        findings.append(Finding(KIND_MISSING_LOCATION, "没有写明诊断服务给出的失效部位"))
+    return findings
 
 
 def build_report_document(
@@ -213,10 +215,9 @@ def build_report_document(
         labels = "、".join(f"“{FIELD_LABELS_ZH[name]}”" for name in overridden)
         notes.append(f"大模型给出的{labels}与诊断服务不一致，已按诊断服务填写")
 
-    sources = [diagnosis_payload(report, settings), rules_payload(settings)]
     text: dict = {}
     source: dict[str, str] = {}
-    rejected: dict[str, list[str]] = {}
+    rejected: dict[str, dict[str, list[str]]] = {}
     for name in TEXT_FIELDS:
         value = parsed.get(name)
         if name == "actions":
@@ -230,15 +231,15 @@ def build_report_document(
             if parsed:
                 notes.append(f"大模型输出缺少“{TEXT_LABELS_ZH[name]}”，改用模板")
         else:
-            problem = _text_problem(name, "\n".join(value) if isinstance(value, list) else value, report, sources)
-            if problem:
-                notes.append(f"大模型撰写的“{TEXT_LABELS_ZH[name]}”{problem[0]}，改用模板")
-                if problem[1]:
-                    rejected[name] = problem[1]
+            findings = text_findings(name, "\n".join(value) if isinstance(value, list) else value, report, settings)
+            if findings:
+                # label 不含具体数字与失效部位名称，可以写进报告；片段只记入 corrections
+                notes.append(f"大模型撰写的“{TEXT_LABELS_ZH[name]}”不可用（{'；'.join(f.label for f in findings)}），改用模板")
+                rejected[name] = {f.kind: list(f.items) for f in findings}
                 value = None
         text[name] = template[name] if value is None else value
         source[name] = SOURCE_TEMPLATE if value is None else SOURCE_LLM
-    corrections = {k: v for k, v in (("overridden", overridden), ("rejected_numbers", rejected)) if v}
+    corrections = {k: v for k, v in (("overridden", overridden), ("rejected", rejected)) if v}
     return ReportDocument(
         data, status_of(report), text["summary"], text["basis"], list(text["actions"]), source, notes, corrections,
     )
@@ -265,9 +266,7 @@ def generate_report(report: DiagnosisReport, llm=None, settings: DiagnosisSettin
         content = llm.invoke(report_messages(report, settings)).content
     except Exception as e:  # noqa: BLE001 网络、鉴权、限流等任何失败都退回模板
         return build_report_document(report, None, settings, f"大模型调用失败（{type(e).__name__}），文字部分由模板生成")
-    if not isinstance(content, str):
-        content = "".join(part.get("text", "") if isinstance(part, Mapping) else str(part) for part in content)
-    return build_report_document(report, content, settings)
+    return build_report_document(report, message_text(content), settings)
 
 
 # ---------- 渲染 ----------

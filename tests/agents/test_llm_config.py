@@ -16,6 +16,7 @@ from idam.llm import (
     DEFAULT_TIMEOUT,
     ENV_API_KEY,
     ENV_BASE_URL,
+    ENV_DOTENV,
     ENV_FALLBACK_API_KEY,
     ENV_MODEL,
     ENV_TEMPERATURE,
@@ -23,6 +24,8 @@ from idam.llm import (
     LLMConfigError,
     create_chat_model,
     load_llm_settings,
+    message_text,
+    missing_key_message,
 )
 
 
@@ -64,12 +67,21 @@ def test_dotenv_is_read_without_overriding_environment(clean_llm_env, monkeypatc
         encoding="utf-8",
     )
     monkeypatch.setenv(ENV_MODEL, "model-from-env")
-    s = load_llm_settings()
+    s = load_llm_settings(dotenv_path=clean_llm_env)
     assert s.model == "model-from-env"                      # 环境变量优先
     assert s.base_url == "https://file.example.test"        # 环境中没有时取 .env
     assert (s.api_key, s.api_key_source) == ("test-file-key", ENV_FALLBACK_API_KEY)  # .env 中 IDAM key 为空时回退
     import os
     assert ENV_BASE_URL not in os.environ                   # 只读取文件，不改动环境变量
+
+
+def test_dotenv_location_can_be_set_by_environment(tmp_path):
+    dotenv = tmp_path / "other.env"
+    dotenv.write_text(f"{ENV_API_KEY}=test-file-key\n", encoding="utf-8")
+    assert load_llm_settings(environ={ENV_DOTENV: str(dotenv)}).api_key == "test-file-key"
+    assert load_llm_settings(environ={ENV_DOTENV: str(tmp_path / "missing.env")}).api_key is None
+    # 显式给出的 dotenv_path 优先
+    assert load_llm_settings(environ={ENV_DOTENV: str(tmp_path / "missing.env")}, dotenv_path=dotenv).api_key == "test-file-key"
 
 
 def test_explicit_environ_and_dotenv_path(tmp_path):
@@ -89,6 +101,18 @@ def test_missing_key_raises_a_clear_chinese_error(clean_llm_env):
     assert ".env.example" in message
     with pytest.raises(LLMConfigError):
         create_chat_model()
+
+
+def test_missing_key_message_for_the_pages():
+    message = missing_key_message("对话不可用。", restart=True)
+    assert message.startswith("未找到大模型 API key：对话不可用。请") and message.endswith("然后重启应用。")
+    assert ENV_API_KEY in message and ENV_FALLBACK_API_KEY in message and ".env.example" in message
+    assert "重启" not in missing_key_message()
+
+
+def test_message_text_joins_text_parts():
+    assert message_text("回答") == "回答"
+    assert message_text([{"type": "text", "text": "第一段"}, {"type": "image_url"}, "第二段"]) == "第一段第二段"
 
 
 @pytest.mark.parametrize("name, value", [(ENV_TEMPERATURE, "warm"), (ENV_TIMEOUT, "-1"), (ENV_TIMEOUT, "0")])

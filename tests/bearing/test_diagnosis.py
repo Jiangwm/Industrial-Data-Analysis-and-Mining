@@ -21,6 +21,8 @@ from idam.bearing.diagnosis import (
     match_fault_frequencies,
     risk_level,
     trigger_starts,
+    trigger_transitions,
+    true_runs,
 )
 from idam.bearing.metadata import CONDITIONS, FAILURE_LOCATIONS, FS, SNAPSHOT_SAMPLES, fault_frequencies
 from idam.bearing.preprocessing import compute_health_baselines
@@ -238,6 +240,16 @@ def test_trigger_starts_rule():
         trigger_starts([T], 0)
     with pytest.raises(ValueError):
         DiagnosisSettings(reset_after_normal=-1)
+
+
+def test_trigger_transitions_and_runs():
+    T, F = True, False
+    triggers, resets = trigger_transitions([F, T, T, F, T, T])
+    assert triggers.tolist() == [F, T, F, F, T, F] and resets.tolist() == [F, F, F, T, F, F]
+    triggers, resets = trigger_transitions([T, F])  # 第一个位置之前视为未触发
+    assert triggers.tolist() == [T, F] and resets.tolist() == [F, T]
+    assert true_runs([F, T, T, F, T]) == [(1, 2), (4, 4)]
+    assert true_runs([T, T]) == [(0, 1)] and true_runs([F, F]) == [] and true_runs([]) == []
 
 
 def test_anomaly_curve_marks_scores_runs_and_trigger(make_service):

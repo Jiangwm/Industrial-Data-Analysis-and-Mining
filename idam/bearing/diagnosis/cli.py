@@ -32,7 +32,7 @@ import numpy as np
 import pandas as pd
 
 from idam.bearing.dataset import build_snapshot_table
-from idam.bearing.diagnosis.anomaly import AnomalyDetector, trigger_starts
+from idam.bearing.diagnosis.anomaly import AnomalyDetector, trigger_starts, trigger_transitions, true_runs
 from idam.bearing.diagnosis.service import (
     DEFAULT_CONFIG,
     DETECTOR_DIRNAME,
@@ -175,8 +175,8 @@ def summarize_replay(replay: pd.DataFrame, n_consecutive: int = 3) -> dict:
     out = {"bearing_id": bearing.bearing_id, "lifetime_min": bearing.lifetime_min, "true_failure_location": truth}
 
     is_triggered = replay["triggered"].astype(bool)
-    was_triggered = is_triggered.shift(fill_value=False)
-    triggers = replay[is_triggered & ~was_triggered]
+    trigger_mask, reset_mask = trigger_transitions(is_triggered)
+    triggers = replay[trigger_mask]
     triggered = replay[is_triggered]
     trigger = triggers.iloc[0] if len(triggers) else None
     start = None if trigger is None else int(trigger["anomaly_start_index"])
@@ -188,7 +188,7 @@ def summarize_replay(replay: pd.DataFrame, n_consecutive: int = 3) -> dict:
         "trigger_index": None if trigger is None else int(trigger["snapshot_index"]),
         "trigger_progress": None if trigger is None else float(trigger["life_progress"]),
         "n_triggers": len(triggers),
-        "n_resets": int((~is_triggered & was_triggered).sum()),
+        "n_resets": int(reset_mask.sum()),
         "last_trigger_index": None if trigger is None else int(triggers["snapshot_index"].iloc[-1]),
     }
 
@@ -246,22 +246,20 @@ def plot_anomaly_scores(replays: dict[str, pd.DataFrame], title: str) -> Figure:
         levels = replay["risk_level"].to_numpy()
         for level, color in RISK_COLORS.items():
             # 每段连续同一风险等级的快照涂一块，边界取相邻快照的中点
-            inside = np.concatenate([[False], levels == level, [False]])
-            edges = np.flatnonzero(inside[1:] != inside[:-1])
-            for i, (lo, hi) in enumerate(zip(edges[::2], edges[1::2])):
-                ax.axvspan(x[lo] - 0.5, x[hi - 1] + 0.5, color=color, alpha=0.12, lw=0,
+            for i, (lo, hi) in enumerate(true_runs(levels == level)):
+                ax.axvspan(x[lo] - 0.5, x[hi] + 0.5, color=color, alpha=0.12, lw=0,
                            label=f"风险{RISK_LEVEL_ZH[level]}" if i == 0 else None)
         ax.plot(x, replay["anomaly_score"], color="tab:blue", lw=1.2, label="异常分数")
         ax.axhline(replay["anomaly_threshold"].iloc[0], color="tab:blue", ls="--", lw=1, label="阈值")
-        is_triggered = replay["triggered"].astype(bool)
-        triggers = replay[is_triggered & ~is_triggered.shift(fill_value=False)]  # 每次触发（复位后可能再次触发）
+        trigger_mask, reset_mask = trigger_transitions(replay["triggered"])
+        triggers = replay[trigger_mask]  # 每次触发（复位后可能再次触发）
         name = f"{bearing_id}（{FAILURE_LOCATION_ZH[bearing.failure_location]}，{bearing.lifetime_min} min）"
         for i, (trigger, start) in enumerate(zip(triggers["snapshot_index"], triggers["anomaly_start_index"])):
             ax.axvline(int(start), color="black", ls=":", lw=1, label="异常起始" if i == 0 else None)
             ax.axvline(int(trigger), color="black", lw=1.2, label="触发预测" if i == 0 else None)
         if len(triggers):
             first = int(triggers["snapshot_index"].iloc[0])
-            n_resets = int((~is_triggered & is_triggered.shift(fill_value=False)).sum())
+            n_resets = int(reset_mask.sum())
             name += f"\n第 {first} 个快照触发（{first / bearing.lifetime_min:.0%}）"
             name += f"，复位 {n_resets} 次" if n_resets else ""
         else:

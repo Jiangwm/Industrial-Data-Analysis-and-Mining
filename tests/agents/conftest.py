@@ -13,7 +13,7 @@ from idam.bearing.diagnosis import (
     SnapshotEvidence,
 )
 from idam.bearing.metadata import get_bearing
-from idam.llm import ENV_API_KEY, ENV_BASE_URL, ENV_FALLBACK_API_KEY, ENV_MODEL, ENV_TEMPERATURE, ENV_TIMEOUT
+from idam.llm import ENV_API_KEY, ENV_BASE_URL, ENV_DOTENV, ENV_FALLBACK_API_KEY, ENV_MODEL, ENV_TEMPERATURE, ENV_TIMEOUT
 
 KEY_FEATURES = ("h_rms", "v_rms", "h_kurtosis")
 THRESHOLD = 0.6018
@@ -124,9 +124,10 @@ LLM_ENV_NAMES = (ENV_BASE_URL, ENV_MODEL, ENV_API_KEY, ENV_FALLBACK_API_KEY, ENV
 
 @pytest.fixture
 def clean_llm_env(monkeypatch, tmp_path):
-    """删除大模型配置的环境变量，并让默认的 .env 指向临时目录中不存在的文件。返回该 .env 路径。"""
+    """删除大模型配置的环境变量，并用 IDAM_LLM_DOTENV 让默认的 .env 指向临时目录中不存在的文件
+    （页面中的 load_llm_settings() 也不会读到项目的 .env）。返回该 .env 路径。"""
     for name in LLM_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
     dotenv = tmp_path / ".env"
-    monkeypatch.setattr("idam.llm.DOTENV_PATH", dotenv)
+    monkeypatch.setenv(ENV_DOTENV, str(dotenv))
     return dotenv

@@ -7,6 +7,7 @@
     IDAM_LLM_API_KEY      API key；未设置或为空时使用 DEEPSEEK_API_KEY
     IDAM_LLM_TEMPERATURE  可选，默认 0.2
     IDAM_LLM_TIMEOUT      可选，单次请求的超时（秒），默认 60
+    IDAM_LLM_DOTENV       可选，只能用环境变量设置：改读这个 .env 文件（如测试中指向不存在的文件，不读项目的 .env）
 
 key 只保存在 LLMSettings.api_key 中（不出现在 repr 里），不写入日志或结果文件。
 """
@@ -26,6 +27,7 @@ ENV_API_KEY = "IDAM_LLM_API_KEY"
 ENV_FALLBACK_API_KEY = "DEEPSEEK_API_KEY"
 ENV_TEMPERATURE = "IDAM_LLM_TEMPERATURE"
 ENV_TIMEOUT = "IDAM_LLM_TIMEOUT"
+ENV_DOTENV = "IDAM_LLM_DOTENV"
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-chat"
@@ -35,10 +37,29 @@ MAX_RETRIES = 2
 
 DOTENV_PATH = PROJECT_ROOT / ".env"
 
-MISSING_KEY_MESSAGE = (
-    f"未找到大模型 API key：请复制项目根目录的 .env.example 为 .env 并填写 {ENV_API_KEY}，"
-    f"或设置环境变量 {ENV_API_KEY} / {ENV_FALLBACK_API_KEY}。"
+KEY_SETUP_HINT = (
+    f"复制项目根目录的 .env.example 为 .env 并填写 {ENV_API_KEY}，或设置环境变量 {ENV_API_KEY} / {ENV_FALLBACK_API_KEY}"
 )
+
+
+def missing_key_message(effect: str = "", restart: bool = False) -> str:
+    """没有 key 时的中文提示（命令行、首页与诊断页共用）。
+
+    Args:
+        effect: 对调用方的影响，放在配置方法之前，如“对话不可用。”。
+        restart: 是否提示配置后重启应用（Streamlit 界面用）。
+    """
+    return f"未找到大模型 API key：{effect}请{KEY_SETUP_HINT}{'，然后重启应用' if restart else ''}。"
+
+
+MISSING_KEY_MESSAGE = missing_key_message()
+
+
+def message_text(content) -> str:
+    """LangChain 消息的 content（字符串，或文本片段与其他片段的列表）→ 纯文本。"""
+    if isinstance(content, str):
+        return content
+    return "".join(part.get("text", "") if isinstance(part, Mapping) else str(part) for part in content)
 
 
 class LLMConfigError(RuntimeError):
@@ -82,11 +103,13 @@ def load_llm_settings(environ: Mapping[str, str] | None = None, dotenv_path: str
 
     Args:
         environ: 环境变量，默认 os.environ。
-        dotenv_path: .env 文件，默认项目根目录的 .env（调用时读取模块变量 DOTENV_PATH）；文件不存在时忽略。
-            只读取文件，不改动 os.environ；同名变量以 environ 为准。
+        dotenv_path: .env 文件；不给出时取 environ 中的 IDAM_LLM_DOTENV，再没有时为项目根目录的 .env。
+            文件不存在时忽略。只读取文件，不改动 os.environ；同名变量以 environ 为准。
     """
     environ = os.environ if environ is None else environ
-    path = Path(DOTENV_PATH if dotenv_path is None else dotenv_path)
+    if dotenv_path is None:
+        dotenv_path = (environ.get(ENV_DOTENV) or "").strip() or DOTENV_PATH
+    path = Path(dotenv_path)
     file_values = dotenv_values(path) if path.is_file() else {}
 
     def read(name: str) -> str | None:

@@ -114,6 +114,24 @@ def consecutive_counts(flags: Sequence[bool]) -> np.ndarray:
     return counts
 
 
+def trigger_transitions(triggered: Sequence[bool]) -> tuple[np.ndarray, np.ndarray]:
+    """逐位置的触发与复位标记（布尔数组，与 triggered 等长）。triggered[i] 为第 i 个快照处是否处于触发状态。
+
+    触发：该位置处于触发状态而前一个位置不是；复位：反之。第一个位置之前视为未触发。
+    例如 [F, T, T, F, T] → 触发 [F, T, F, F, T]，复位 [F, F, F, T, F]。
+    """
+    t = np.asarray(triggered, dtype=bool)
+    before = np.concatenate([[False], t[:-1]])
+    return t & ~before, ~t & before
+
+
+def true_runs(flags: Sequence[bool]) -> list[tuple[int, int]]:
+    """连续为 True 的各段，每段为 (第一个位置, 最后一个位置)，0 起、含两端。例如 [F, T, T, F, T] → [(1, 2), (4, 4)]。"""
+    f = np.concatenate([[False], np.asarray(flags, dtype=bool), [False]])
+    edges = np.flatnonzero(f[1:] != f[:-1])
+    return [(int(lo), int(hi) - 1) for lo, hi in zip(edges[::2], edges[1::2])]
+
+
 def trigger_starts(flags: Sequence[bool], n_consecutive: int, reset_after_normal: int = 0) -> list[int | None]:
     """逐个位置给出当前触发段的起点（0 起的位置），未触发处为 None。flags[i] 为第 i 个快照是否异常。
 

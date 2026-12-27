@@ -8,7 +8,15 @@
 命令行见 idam.bearing.diagnosis.cli（python -m idam.bearing.diagnosis fit / replay）。
 """
 
-from idam.bearing.diagnosis.anomaly import DEFAULT_FEATURES, AnomalyDetector, consecutive_counts, detector_path, trigger_starts
+from idam.bearing.diagnosis.anomaly import (
+    DEFAULT_FEATURES,
+    AnomalyDetector,
+    consecutive_counts,
+    detector_path,
+    trigger_starts,
+    trigger_transitions,
+    true_runs,
+)
 from idam.bearing.diagnosis.evidence import (
     EnvelopeSettings,
     FaultFrequencyMatch,
@@ -38,6 +46,7 @@ from idam.bearing.diagnosis.service import (
 
 __all__ = [
     "DEFAULT_FEATURES", "AnomalyDetector", "consecutive_counts", "detector_path", "trigger_starts",
+    "trigger_transitions", "true_runs",
     "EnvelopeSettings", "FaultFrequencyMatch", "FaultFrequencyPeak", "FeatureChange",
     "fault_frequency_peaks", "feature_changes", "match_fault_frequencies",
     "DEFAULT_KEY_FEATURES", "FIELD_LABELS_ZH", "REPORT_FIELDS", "RISK_LEVEL_ZH",

@@ -2,7 +2,8 @@
 
 浮点数保留 TOOL_FLOAT_DECIMALS 位小数（只为缩短输出；诊断报告的数据字段不经过这里，直接取自 DiagnosisReport）。
 每个输出都带上中文名（失效部位、风险等级、状态、特征），以及判断规则的数值（连续多少个异常快照触发等），
-让回答中出现的规则数字也有来源。真实失效部位与真实剩余寿命不进入任何输出。
+让回答中出现的规则数字也有来源。真实失效部位、真实剩余寿命与总寿命不进入任何输出；寿命进度 life_progress
+（= 快照序号 / 总寿命，回放时才知道）也不交给大模型（HIDDEN_FIELDS），否则可以由它反推总寿命和真实剩余寿命。
 """
 
 from collections.abc import Mapping
@@ -11,10 +12,11 @@ import math
 
 import pandas as pd
 
-from idam.bearing.diagnosis import RISK_LEVEL_ZH, DiagnosisReport, DiagnosisSettings, SnapshotEvidence
+from idam.bearing.diagnosis import RISK_LEVEL_ZH, DiagnosisReport, DiagnosisSettings, SnapshotEvidence, trigger_transitions
 from idam.bearing.metadata import FAILURE_LOCATION_ZH
 
 TOOL_FLOAT_DECIMALS = 4
+HIDDEN_FIELDS = ("life_progress",)  # 诊断报告中不交给大模型的字段
 
 STATUS_NORMAL, STATUS_WATCH, STATUS_TRIGGERED = "normal", "watch", "triggered"
 STATUS_ZH = {
@@ -88,9 +90,10 @@ def rules_payload(settings: DiagnosisSettings) -> dict:
 
 
 def diagnosis_payload(report: DiagnosisReport, settings: DiagnosisSettings) -> dict:
-    """诊断报告的全部数据字段 + 中文名 + 规则。"""
+    """诊断报告的数据字段（不含 HIDDEN_FIELDS）+ 中文名 + 规则。"""
     status = status_of(report)
-    payload = report.to_dict() | {
+    data = {k: v for k, v in report.to_dict().items() if k not in HIDDEN_FIELDS}
+    payload = data | {
         "status": status,
         "status_zh": STATUS_ZH[status],
         "failure_location_zh": FAILURE_LOCATION_ZH.get(report.failure_location) if report.failure_location else None,
@@ -105,11 +108,10 @@ def diagnosis_payload(report: DiagnosisReport, settings: DiagnosisSettings) -> d
 
 
 def trigger_events(curve: pd.DataFrame) -> tuple[list[int], list[int]]:
-    """异常分数曲线中每次触发预测、每次复位的快照序号。"""
-    triggered = curve["triggered"].astype(bool)
-    previous = triggered.shift(fill_value=False)
-    index = curve["snapshot_index"]
-    return [int(i) for i in index[triggered & ~previous]], [int(i) for i in index[~triggered & previous]]
+    """异常分数曲线中每次触发预测、每次复位的快照序号（逐位置的判断见 trigger_transitions）。"""
+    triggers, resets = trigger_transitions(curve["triggered"])
+    index = curve["snapshot_index"].to_numpy()
+    return [int(i) for i in index[triggers]], [int(i) for i in index[resets]]
 
 
 def curve_payload(curve: pd.DataFrame, settings: DiagnosisSettings, recent: int = 10) -> dict:
@@ -151,7 +153,7 @@ def curve_payload(curve: pd.DataFrame, settings: DiagnosisSettings, recent: int 
 
 def evidence_payload(evidence: SnapshotEvidence) -> dict:
     """一个快照的诊断依据：关键特征（值、健康基线、倍数）与 4 个故障特征频率 1、2 倍频处的包络谱峰值。"""
-    payload = evidence.to_dict()
+    payload = {k: v for k, v in evidence.to_dict().items() if k not in HIDDEN_FIELDS}
     for change in payload["feature_changes"]:
         change["label_zh"] = feature_label_zh(change["feature"])
     payload["channel_labels_zh"] = CHANNEL_ZH

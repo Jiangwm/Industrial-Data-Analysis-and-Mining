@@ -6,6 +6,8 @@
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from idam.agents.diagnosis_agent import AgentTurn
+from idam.agents.grounding import Finding
 from idam.bearing.diagnosis import DiagnosisService
 from idam.config import PROJECT_ROOT
 
@@ -34,10 +36,15 @@ def markdown_text(at: AppTest) -> str:
     return "\n".join(m.value for m in at.markdown)
 
 
+def fake_turn(k: int, answer: str = "剩余寿命约 53.7 分钟。", findings=()) -> AgentTurn:
+    """不调用大模型的一轮问答（Bearing1_1 第 k 个快照），直接放进会话状态。"""
+    return AgentTurn("这个轴承还能用多久？", "Bearing1_1", k, answer, [], list(findings))
+
+
 def test_diagnosis_page_replays_without_an_llm_key(page):
     at = page.run()
     assert not at.exception
-    assert any("未配置大模型 API key" in info.value for info in at.info)
+    assert any("未找到大模型 API key" in info.value for info in at.info)
     assert at.chat_input(key="diag_chat").proto.disabled
     assert at.button(key="diag_report_llm").disabled
     assert at.selectbox(key="diag_bearing").options == ["Bearing1_1", "Bearing1_2", "Bearing1_3", "Bearing1_4", "Bearing1_5"]
@@ -57,7 +64,43 @@ def test_diagnosis_page_replays_without_an_llm_key(page):
     assert not at.exception and at.slider(key="diag_k").value == 1
 
 
+def test_chat_is_cleared_when_the_replay_goes_back_or_the_bearing_changes(page):
+    page.session_state["diag_k"] = 40
+    page.session_state["diag_turns"] = [fake_turn(40)]
+    at = page.run()
+    assert not at.exception and len(at.chat_message) == 2  # 问题与回答
+    at.button(key="diag_next").click().run()               # 前进：保留
+    assert len(at.chat_message) == 2
+    at.button(key="diag_prev").click().run()               # 回到提问时的第 40 个快照：保留
+    assert len(at.chat_message) == 2
+    at.button(key="diag_prev").click().run()               # 第 39 个快照早于提问时的快照：清空
+    assert not at.exception and len(at.chat_message) == 0 and at.session_state["diag_turns"] == []
+
+    at.session_state["diag_turns"] = [fake_turn(39)]
+    at.run()
+    assert len(at.chat_message) == 2
+    at.selectbox(key="diag_bearing").select("Bearing1_5").run()  # 换轴承：清空
+    assert not at.exception and len(at.chat_message) == 0
+
+    at.session_state["diag_turns"] = [fake_turn(1, answer="设备正常。")]
+    at.selectbox(key="diag_bearing").select("Bearing1_1").run()
+    at.session_state["diag_turns"] = [fake_turn(1, answer="设备正常。")]
+    at.run()
+    assert len(at.chat_message) == 2
+    at.button(key="diag_reset").click().run()  # 重置：清空
+    assert len(at.chat_message) == 0
+
+
+def test_findings_are_shown_under_the_answer(page):
+    finding = Finding("duration", "分钟以外的时长", ("2 小时",))
+    page.session_state["diag_turns"] = [fake_turn(1, "剩余寿命约 2 小时。", [finding])]
+    at = page.run()
+    assert not at.exception
+    assert any("找不到来源" in w.value and "分钟以外的时长：2 小时" in w.value for w in at.warning)
+    assert "剩余寿命约 2 小时。" in markdown_text(at)  # 回答照常显示
+
+
 def test_home_page_shows_the_missing_key_hint(clean_llm_env, clear_caches):
     at = AppTest.from_file(str(HOME), default_timeout=60).run()
     assert not at.exception
-    assert any("未找到 API key" in w.value for w in at.warning)
+    assert any("未找到大模型 API key" in w.value for w in at.warning)

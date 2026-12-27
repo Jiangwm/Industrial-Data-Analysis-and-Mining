@@ -14,14 +14,17 @@ if str(ROOT) not in sys.path:  # 从任意目录启动时也能导入 idam
 
 import streamlit as st
 
-from idam.llm import ENV_API_KEY, ENV_FALLBACK_API_KEY, LLMConfigError, load_llm_settings
+from idam.llm import LLMConfigError, load_llm_settings, missing_key_message
 
 st.set_page_config(page_title="工业数据分析与挖掘综合实训", page_icon="🏭", layout="wide")
 
 st.title("工业数据分析与挖掘综合实训：工业智能体")
 st.markdown(
-    "在轴承振动数据与钢材表面缺陷模型之上构建的两个对话式智能体。智能体的结论只来自工具的计算结果，"
-    "大模型负责组织语言和给出建议。"
+    "在轴承振动数据与钢材表面缺陷模型之上构建的两个对话式智能体。智能体先调用工具取得计算结果，大模型负责组织语言和给出建议：\n"
+    "- **诊断报告**的数字与类别字段由代码从诊断服务填入；大模型只撰写结论、判断依据与处置建议，"
+    "文字中的数字或结论找不到来源、与诊断服务矛盾时，该段改用模板文字。\n"
+    "- **对话回答**由大模型根据本轮的工具结果撰写，不能保证完全正确。代码按关键词规则核对其中的数字与结论，"
+    "发现没有来源的数字或与诊断服务矛盾的说法时，在回答下方给出提示（不拦截回答）。"
 )
 
 st.subheader("页面")
@@ -42,7 +45,4 @@ else:
     if settings.has_api_key:
         st.success(f"已找到 API key（来自 {settings.api_key_source}）。")
     else:
-        st.warning(
-            f"未找到 API key：回放、异常分数曲线和诊断报告的数据部分照常可用，对话不可用。"
-            f"请复制 .env.example 为 .env 并填写 {ENV_API_KEY}，或设置环境变量 {ENV_FALLBACK_API_KEY}，然后重启应用。"
-        )
+        st.warning(missing_key_message("回放、异常分数曲线和诊断报告的数据部分照常可用，对话不可用。", restart=True))

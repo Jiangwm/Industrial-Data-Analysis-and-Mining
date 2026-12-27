@@ -1,6 +1,7 @@
 """诊断页：选择测试轴承，按时间顺序回放快照，查看异常分数曲线与最新诊断报告，并向诊断智能体提问。
 
 诊断服务用 st.cache_resource 缓存（各会话共用，快照只读取一次）；诊断智能体与对话历史按会话保存。
+换轴承、或回放退回到对话中某个问题之前的快照时，清空对话历史并重置智能体，已显示的回答不会引用之后的快照。
 没有大模型 key 时，回放、曲线和诊断报告（文字由模板生成）照常可用，对话区给出提示并禁用。
 """
 
@@ -14,7 +15,7 @@ if str(ROOT) not in sys.path:  # 从任意目录启动时也能导入 idam
 
 import streamlit as st
 
-from idam.agents.diagnosis_agent import AgentTurn, DiagnosisAgent
+from idam.agents.diagnosis_agent import SUGGESTED_QUESTIONS, AgentTurn, DiagnosisAgent
 from idam.agents.diagnosis_payload import STATUS_SHORT_ZH, STATUS_ZH, status_of
 from idam.agents.diagnosis_report import build_report_document, generate_report, render_report_markdown
 from idam.agents.diagnosis_tools import DiagnosisToolkit, ReplayContext
@@ -24,18 +25,17 @@ from idam.bearing.diagnosis.service import DEFAULT_CONFIG
 from idam.bearing.metadata import get_bearing
 from idam.bearing.splits import get_split_scheme
 from idam.config import load_config
-from idam.llm import ENV_API_KEY, ENV_FALLBACK_API_KEY, LLMConfigError, create_chat_model, load_llm_settings
+from idam.llm import LLMConfigError, create_chat_model, load_llm_settings, missing_key_message
 
-SUGGESTED_QUESTIONS = ("现在设备状态怎么样？", "这个轴承还能用多久？", "为什么判断是外圈故障？")
 SERVICE_ERRORS = (FileNotFoundError, KeyError, ValueError)
 SERVICE_HINT = (
     "诊断服务需要 results/ 中的健康基线、异常检测模型、svm 分类器与 random_forest 剩余寿命模型，"
     "请先按 README 依次运行 fit_preprocessor、train_classifier、train_rul 与 python -m idam.bearing.diagnosis fit。"
 )
-NO_KEY_MESSAGE = (
-    f"未配置大模型 API key：回放、异常分数曲线和诊断报告的数据部分照常显示，报告文字由模板生成，对话区不可用。"
-    f"配置方法：复制项目根目录的 .env.example 为 .env 并填写 {ENV_API_KEY}，或设置环境变量 {ENV_FALLBACK_API_KEY}，然后重启应用。"
+NO_KEY_MESSAGE = missing_key_message(
+    "回放、异常分数曲线和诊断报告的数据部分照常显示，报告文字由模板生成，对话区不可用。", restart=True,
 )
+FINDINGS_HINT = "自动核对发现下列内容在本轮工具结果和当前诊断报告中找不到来源，或与诊断服务的结论矛盾，请以诊断报告为准："
 
 st.set_page_config(page_title="诊断智能体", page_icon="🛠️", layout="wide")
 
@@ -70,24 +70,27 @@ def lifetime_of(bearing_id: str) -> int:
     return get_bearing(bearing_id).lifetime_min
 
 
-def on_bearing_change() -> None:
+def clear_chat() -> None:
+    """清空对话历史，并把智能体的对话与回放状态重置为当前回放位置。"""
+    state.diag_turns = []
+    if "diag_agent" in state:
+        state.diag_agent.reset(state.diag_bearing, state.diag_k)
+
+
+def chat_is_stale(bearing_id: str, k: int) -> bool:
+    """对话中是否有其他轴承、或比第 k 个快照更晚的快照上的问答（换了轴承或回放后退）。"""
+    return any(t.bearing_id != bearing_id or t.snapshot_index > k for t in state.diag_turns)
+
+
+def rewind() -> None:
+    """回到第 1 个快照并停止播放（换轴承、点“重置”时），同时清空对话。"""
     state.diag_k = 1
     state.diag_playing = False
+    clear_chat()
 
 
 def move(delta: int) -> None:
     state.diag_k = min(max(state.diag_k + delta, 1), lifetime_of(state.diag_bearing))
-
-
-def reset() -> None:
-    state.diag_k = 1
-    state.diag_playing = False
-
-
-def clear_chat() -> None:
-    state.diag_turns = []
-    if "diag_agent" in state:
-        state.diag_agent.reset()
 
 
 # ---------- 侧边栏：轴承与回放设置 ----------
@@ -95,18 +98,20 @@ def clear_chat() -> None:
 split, bearings = get_split()
 with st.sidebar:
     st.header("回放设置")
-    bearing = st.selectbox("测试轴承", bearings, key="diag_bearing", on_change=on_bearing_change,
-                           help=f"划分方案 {split} 的测试轴承")
+    bearing = st.selectbox("测试轴承", bearings, key="diag_bearing", on_change=rewind,
+                           help=f"划分方案 {split} 的测试轴承；切换时清空对话")
     lifetime = lifetime_of(bearing)
     st.number_input("每步快照数", min_value=1, max_value=20, key="diag_step")
     st.toggle("自动播放", key="diag_playing")
     st.select_slider("播放间隔（秒）", options=[0.5, 1.0, 2.0, 3.0], key="diag_interval")
-    st.caption("每个快照对应 1 分钟的振动数据；回放模拟实时读取，智能体只能看到已回放的快照。")
+    st.caption("每个快照对应 1 分钟的振动数据；回放模拟实时读取，智能体只能看到已回放的快照。回放退回到提问时的快照之前会清空对话。")
 
+service = get_service()
 st.title("诊断智能体")
 st.caption(
-    "按时间顺序回放测试轴承的快照：Isolation Forest 逐个判断快照是否异常，连续 3 个异常快照后触发失效部位与剩余寿命预测。"
-    "诊断报告中的数字全部来自诊断服务，大模型只撰写文字。"
+    f"按时间顺序回放测试轴承的快照：Isolation Forest 逐个判断快照是否异常，连续 {service.settings.n_consecutive} 个"
+    "异常快照后触发失效部位与剩余寿命预测。诊断报告中的数字与类别字段由代码从诊断服务填入，大模型只撰写文字；"
+    "对话回答经代码核对，发现没有来源的数字或矛盾的结论时在回答下方提示。"
 )
 
 try:
@@ -119,7 +124,6 @@ else:
     if not llm_ready:
         st.info(NO_KEY_MESSAGE)
 
-service = get_service()
 state.diag_k = min(state.diag_k, lifetime)
 
 
@@ -139,9 +143,12 @@ def replay_panel() -> None:
     cols = st.columns([1, 1, 1, 7], vertical_alignment="bottom")
     cols[0].button("上一步", key="diag_prev", on_click=move, args=(-state.diag_step,), width="stretch")
     cols[1].button("下一步", key="diag_next", on_click=move, args=(state.diag_step,), width="stretch")
-    cols[2].button("重置", key="diag_reset", on_click=reset, width="stretch")
+    cols[2].button("重置", key="diag_reset", on_click=rewind, width="stretch")
     cols[3].slider("快照序号", min_value=1, max_value=total, key="diag_k")
     k = state.diag_k
+    if chat_is_stale(bearing_id, k):  # 上一步、拖动滑块退回到提问时的快照之前
+        clear_chat()
+        st.rerun()  # 重绘整页，去掉已显示的对话
     st.progress(k / total, text=f"回放进度：{bearing_id} 第 {k} / {total} 个快照（寿命进度 {k / total:.1%}）")
 
     try:
@@ -181,7 +188,7 @@ def replay_panel() -> None:
         with st.container(height=520):
             st.markdown(render_report_markdown(doc))
         with st.expander("诊断报告 JSON（固定字段）"):
-            st.json(doc.to_dict(), expanded=False)
+            st.json(doc.to_dict(), expanded=False)  # 不含 corrections（被拒绝的大模型输出）
 
 
 replay_panel()
@@ -196,6 +203,8 @@ def show_turn(turn: AgentTurn) -> None:
         st.caption(f"提问时的回放状态：{turn.bearing_id} 第 {turn.snapshot_index} 个快照")
     with st.chat_message("assistant"):
         st.markdown(turn.answer or "（没有回答）")
+        if turn.findings:
+            st.warning(FINDINGS_HINT + "\n\n" + "\n".join(f"- {f.describe()}" for f in turn.findings))
         if turn.tool_calls:
             with st.expander(f"工具调用 {len(turn.tool_calls)} 次：{'、'.join(turn.tool_names)}"):
                 for call in turn.tool_calls:

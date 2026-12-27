@@ -1,6 +1,7 @@
 """诊断智能体的工具：注入假诊断服务，检查返回合法 JSON、数字取自诊断服务、默认取当前回放状态、不能查看之后的快照。"""
 
 import json
+import re
 
 import pytest
 
@@ -30,8 +31,9 @@ def test_diagnose_returns_the_service_numbers(toolkit, fake_service):
     report = fake_service.diagnose("Bearing1_3", 100)
     assert (out["bearing_id"], out["snapshot_index"]) == ("Bearing1_3", 100)  # 默认取当前回放状态
     for name in ("anomaly_score", "anomaly_threshold", "failure_location_confidence", "rul_norm_pred",
-                 "rul_pred_min", "rul_lower_min", "rul_upper_min", "life_progress"):
+                 "rul_pred_min", "rul_lower_min", "rul_upper_min"):
         assert out[name] == r(getattr(report, name)), name
+    assert "life_progress" not in out  # 寿命进度可反推总寿命，不交给大模型
     for name in ("triggered", "is_anomalous", "consecutive_anomalies", "anomaly_start_index", "anomaly_duration_min",
                  "failure_location", "risk_level"):
         assert out[name] == getattr(report, name), name
@@ -54,7 +56,7 @@ def test_diagnose_before_trigger_has_no_failure_location_or_rul(toolkit):
 
 def test_explicit_snapshot_cannot_go_beyond_the_replay(toolkit, fake_service):
     out = strict_json(toolkit.diagnose("Bearing1_3", 101))
-    assert "error" in out and "100" in out["error"]
+    assert "1 ~ 100" in out["error"] and "158" not in out["error"]  # 只给出回放到的快照，不给出总寿命
     assert fake_service.calls == []  # 没有调用诊断服务
     assert "error" in strict_json(toolkit.diagnose(snapshot_index=0))
 
@@ -64,7 +66,17 @@ def test_other_bearings_need_an_index_and_must_be_test_bearings(toolkit):
     out = strict_json(toolkit.diagnose("Bearing1_1", 50))
     assert (out["bearing_id"], out["snapshot_index"]) == ("Bearing1_1", 50)
     assert "不是可诊断的测试轴承" in strict_json(toolkit.diagnose("Bearing2_1", 5))["error"]
-    assert "1 ~ 123" in strict_json(toolkit.diagnose("Bearing1_1", 500))["error"]
+    error = strict_json(toolkit.diagnose("Bearing1_1", 500))["error"]
+    assert "没有第 500 个快照" in error and "123" not in error  # Bearing1_1 总寿命 123 min
+
+
+def test_tool_outputs_do_not_reveal_lifetime_or_ground_truth(toolkit):
+    outputs = [toolkit.diagnose(), toolkit.anomaly_curve(recent=10), toolkit.evidence(), toolkit.list_bearings(),
+               toolkit.diagnose("Bearing1_3", 159), toolkit.diagnose("Bearing1_3", 200)]
+    for text in outputs:
+        assert "life_progress" not in text and "lifetime" not in text and "true_" not in text
+        # Bearing1_3 的总寿命 158 与第 100 个快照的真实剩余寿命 58 都不作为完整的数出现
+        assert not re.search(r"(?<![\d.])(158|58)(?![\d.])", text), text
 
 
 def test_service_errors_become_error_json(toolkit, fake_service, monkeypatch):
@@ -72,6 +84,14 @@ def test_service_errors_become_error_json(toolkit, fake_service, monkeypatch):
         raise FileNotFoundError("缺少失效部位分类器 model.joblib")
     monkeypatch.setattr(fake_service, "diagnose", missing)
     assert strict_json(toolkit.diagnose()) == {"error": "缺少失效部位分类器 model.joblib"}
+
+
+def test_other_service_errors_only_give_the_exception_type(toolkit, fake_service, monkeypatch):
+    def broken(*args):
+        raise ValueError("Bearing1_3 应有 1.csv ~ 158.csv 共 158 个快照，实际 157 个")
+    monkeypatch.setattr(fake_service, "evidence", broken)
+    error = strict_json(toolkit.evidence())["error"]
+    assert "ValueError" in error and "158" not in error
 
 
 def test_anomaly_curve_summary_matches_the_service_curve(toolkit, fake_service):

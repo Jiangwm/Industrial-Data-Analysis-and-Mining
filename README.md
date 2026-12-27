@@ -114,6 +114,7 @@ Copy-Item .env.example .env   # 在 .env 中填写 IDAM_LLM_API_KEY；留空时�
 | `IDAM_LLM_MODEL` | `deepseek-chat` | 模型名 |
 | `IDAM_LLM_API_KEY` | （空） | API key；未设置或为空时使用 `DEEPSEEK_API_KEY` |
 | `IDAM_LLM_TEMPERATURE`、`IDAM_LLM_TIMEOUT` | `0.2`、`60` | 可选：采样温度、单次请求超时（秒） |
+| `IDAM_LLM_DOTENV` | 项目根目录的 `.env` | 可选，只能用环境变量设置：改读另一个 `.env` 文件（测试中用它避开项目的 `.env`） |
 
 `.env` 已在 `.gitignore` 中，不要把 key 写进其他文件。在项目根目录用 agents 环境的 python 启动应用，浏览器打开 http://localhost:8501：
 
@@ -123,11 +124,12 @@ python -m streamlit run app/Home.py
 # 不激活环境时：conda run --no-capture-output -n agents python -m streamlit run app/Home.py
 # 或直接调用环境中的 python：C:\Users\<用户名>\.conda\envs\agents\python.exe -m streamlit run app/Home.py
 
-# 诊断智能体验收：按 docs/acceptance/diagnosis_agent.md 用真实大模型提问（约 12 次调用），对话记录写入 results/agents/diagnosis_acceptance.md
+# 诊断智能体验收：按 docs/acceptance/diagnosis_agent.md 用真实大模型提问（约 11 次调用），对话记录写入 results/agents/diagnosis_acceptance.md
 python -m idam.agents.diagnosis_acceptance
 ```
 
 - 首页 `app/Home.py` 显示大模型配置状态。诊断页 `app/pages/1_诊断.py`：选择测试轴承，按步、拖动或自动播放回放快照，查看异常分数曲线与最新诊断报告，并向诊断智能体提问。质检页由工单 #15 补充（`app/pages/` 下按文件名前缀的数字排序）。
+- 诊断报告的数字与类别字段由代码从诊断服务填入；对话回答由代码核对数字与结论，发现没有来源的数字或与诊断服务矛盾的说法时在回答下方提示。换轴承、重置或回放退回到提问时的快照之前，对话清空。
 - 诊断页需要诊断服务的模型（上面“诊断服务”的 `fit` 及其前置训练）。没有 key 时回放、曲线和诊断报告的数据部分照常可用，报告文字由模板生成，对话区禁用并给出提示。
 
 ---

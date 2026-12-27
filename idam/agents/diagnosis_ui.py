@@ -3,6 +3,7 @@
 import pandas as pd
 
 from idam.agents.diagnosis_payload import trigger_events
+from idam.bearing.diagnosis import true_runs
 
 
 def anomaly_curve_figure(curve: pd.DataFrame, lifetime: int, title: str = ""):
@@ -25,13 +26,8 @@ def anomaly_curve_figure(curve: pd.DataFrame, lifetime: int, title: str = ""):
                   annotation_text=f"阈值 {threshold:.4f}", annotation_position="top left")
 
     triggered = curve["triggered"].astype(bool).to_numpy()
-    start = None
-    for i, flag in enumerate([*triggered, False]):
-        if flag and start is None:
-            start = i
-        elif not flag and start is not None:
-            fig.add_vrect(x0=x.iloc[start] - 0.5, x1=x.iloc[i - 1] + 0.5, fillcolor="#ff7f0e", opacity=0.12, line_width=0)
-            start = None
+    for lo, hi in true_runs(triggered):
+        fig.add_vrect(x0=x.iloc[lo] - 0.5, x1=x.iloc[hi] + 0.5, fillcolor="#ff7f0e", opacity=0.12, line_width=0)
     triggers, resets = trigger_events(curve)
     for k in triggers:
         fig.add_vline(x=k, line={"color": "black", "width": 1.5},
