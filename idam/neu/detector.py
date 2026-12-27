@@ -1,16 +1,20 @@
-"""质检智能体使用的缺陷检测器：加载训练好的 YOLO 权重，输入一张图片，返回检出的框列表（工单 #11）。
+"""质检使用的缺陷检测器：输入一张图片，返回检出的框列表（YOLO 实现见工单 #11，接口与测试桩见工单 #14）。
 
-后续工单会定义抽象的检测器接口，这里只提供 YOLO 实现。框的缺陷类别为 idam.neu.metadata.DEFECT_CLASSES 中的
-name（如 "rolled-in_scale"），坐标为原图像素坐标。权重由 python -m idam.neu.train_detector 生成。
+- Detector：检测器接口（Protocol），detect(image) → list[DetectedBox]，按置信度从高到低排列，没有检出时为空列表。
+  质检服务（idam.neu.quality）只依赖这个接口。
+- YoloDetector：正式实现，加载 python -m idam.neu.train_detector 生成的 YOLO 权重。
+- ScriptedDetector：测试桩，按图片编号返回预先给定的框，不加载模型、不读图片。
+
+框的缺陷类别为 idam.neu.metadata.DEFECT_CLASSES 中的 name（如 "rolled-in_scale"），坐标为原图像素坐标。
 
 置信度阈值、NMS IoU 阈值与输入尺寸只在 configs/neu.toml 的 [detector] 中设置一处：用
 YoloDetector.from_config(weights, config["detector"]) 创建检测器，与训练、评估所用的值一致。
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 from PIL import Image
@@ -37,6 +41,13 @@ class DetectedBox:
         return asdict(self)
 
 
+@runtime_checkable
+class Detector(Protocol):
+    """检测器接口：一张图片（路径、PIL 图像或数组）→ 检出的框，按置信度从高到低排列；没有检出时返回空列表。"""
+
+    def detect(self, image: Any) -> list[DetectedBox]: ...
+
+
 def _source(image: Any) -> Any:
     """图片路径、PIL 图像或 numpy 数组 → Ultralytics 可接受的输入。
 
@@ -55,7 +66,7 @@ def _source(image: Any) -> Any:
 
 
 class YoloDetector:
-    """YOLO 缺陷检测器。
+    """YOLO 缺陷检测器，Detector 接口的正式实现。
 
     Args:
         weights: 权重文件路径（如 results/neu/det/yolo11n/weights/best.pt），或已加载的 Ultralytics YOLO 模型
@@ -120,3 +131,36 @@ class YoloDetector:
             for xyxy, p, c in zip(boxes.xyxy.tolist(), boxes.conf.tolist(), boxes.cls.tolist())
         ]
         return sorted(detected, key=lambda b: -b.confidence)
+
+
+def image_id_of(image: str | Path) -> str:
+    """图片路径或图片编号 → 图片编号（文件名主干），如 results/x/scratches_12.jpg → "scratches_12"。"""
+    if not isinstance(image, (str, Path)):
+        raise TypeError(f"ScriptedDetector 只接受图片路径或图片编号，实际为 {type(image).__name__}")
+    return Path(image).stem
+
+
+class ScriptedDetector:
+    """测试桩：按图片编号返回预先给定的框，不加载模型、不读图片。
+
+    Args:
+        boxes: 图片编号 → 该图片的框（DetectedBox）。编号不在其中的图片返回 default。
+        default: 其余图片的框，默认为空（未检出）。
+
+    detect 接受图片路径或图片编号（取文件名主干，如 scratches_12.jpg → scratches_12），返回按置信度从高到低排列的框；
+    calls 依次记下每次收到的图片编号。缺陷类别不是 6 个 NEU 缺陷类别之一时，构造时报 ValueError。
+    """
+
+    def __init__(self, boxes: Mapping[str, Iterable[DetectedBox]] | None = None, default: Iterable[DetectedBox] = ()):
+        self.boxes = {image_id: list(b) for image_id, b in (boxes or {}).items()}
+        self.default = list(default)
+        unknown = sorted({b.defect_class for b in [*self.default, *(x for v in self.boxes.values() for x in v)]}
+                         - set(CLASS_NAMES))
+        if unknown:
+            raise ValueError(f"未知的缺陷类别 {unknown}，应为 {CLASS_NAMES} 之一")
+        self.calls: list[str] = []
+
+    def detect(self, image: str | Path) -> list[DetectedBox]:
+        image_id = image_id_of(image)
+        self.calls.append(image_id)
+        return sorted(self.boxes.get(image_id, self.default), key=lambda b: -b.confidence)

@@ -105,3 +105,22 @@ translate = 0.1          # 平移与缩放保持 Ultralytics 默认值，Mosaic 
 scale = 0.5
 mosaic = 1.0             # 前 290 个 epoch 每张训练图都做 Mosaic
 mixup = 0.0
+
+# 质检服务（工单 #14，python -m idam.neu.quality run / summary）。检测器阈值取 [detector]，
+# 权重为 <results_dir>/det/<[detector] name>/weights/best.pt；产线图片为共用划分表的测试集（270 张）。
+[quality]
+db_path = "results/neu/quality/quality.db"   # 汇总文件写在同一目录
+n_machines = 4
+seed = 42                       # 排产的随机种子
+start_time = 2026-12-28T08:00:00   # 第 1 轮的时间戳；各机台同时生产，之后每轮加 interval_s
+interval_s = 60                 # 每个机台每 60 s 生产一件
+warning_streak = 3              # 同一机台连续 3 件主缺陷为同一缺陷类别时发出缺陷预警
+batch_size = 8                  # “处理下一批图片”每批的件数（4 个机台各 2 件）
+
+# 注入：machine 号机台后半段（轮次 ≥ ⌈总轮数 × start_fraction⌉）的时位中，round(share × 时位数) 个预先放入随机抽取的
+# defect_class 图片，其余图片打乱后填入其余时位（见 idam/neu/quality/line.py）
+[quality.injection]
+machine_id = 3
+defect_class = "scratches"
+start_fraction = 0.5
+share = 0.6

@@ -17,7 +17,7 @@ Industrial-Data-Analysis-and-Mining/
 │   ├── llm.py                 # 两个智能体共用的大模型配置（读 .env / 环境变量）
 │   ├── agents/                # 诊断智能体：工具、诊断报告生成与渲染、验收脚本
 │   ├── bearing/               # XJTU-SY：元数据、快照特征表、划分方案、包络谱、导出命令
-│   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练与对照实验命令、探索绘图、YOLO 转换与检测器
+│   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练与对照实验命令、探索绘图、YOLO 转换与检测器、质检服务（quality/）
 ├── configs/                   # 配置文件（bearing.toml、neu.toml：数据目录、划分方案、训练超参数）
 ├── app/                       # Streamlit 多页应用：Home.py 首页，pages/1_诊断.py 诊断页
 ├── .env.example               # 大模型配置模板（复制为 .env 后填写 key；.env 不纳入 Git）
@@ -94,6 +94,11 @@ conda run -n agents python -m idam.neu.export_yolo
 conda run -n agents python -m idam.neu.train_detector
 conda run -n agents python -m idam.neu.train_detector --epochs 3 --name try   # 快速试跑，输出到 results/neu/det/try/
 conda run -n agents python -m idam.neu.train_detector --eval-only             # 不训练、不重新转换：用已有 best.pt 在已有的 results/neu/yolo/ 上重新评估与测速
+
+# 质检服务（设置见 configs/neu.toml 的 [quality]，需先训练 YOLO11n）：把测试集 270 张图排给 4 个机台（3 号机台后半段集中出现划痕），
+# 用 YOLO 逐批检测，写入 SQLite 的检测记录与缺陷预警（results/neu/quality/quality.db），并写出各机台统计、缺陷预警列表与看板图
+conda run -n agents python -m idam.neu.quality run --reset   # 清空数据库后从头跑（GPU；没有 GPU 时加 --device cpu）；不加 --reset 时从已处理的件之后续跑
+conda run -n agents python -m idam.neu.quality summary       # 只读打开数据库，打印各机台统计与缺陷预警，重新写出汇总文件
 ```
 
 - 轴承数据探索与特征筛选见 `notebooks/bearing_eda.ipynb`（先运行 `fit_preprocessor`），NEU 数据探索见 `notebooks/neu_eda.ipynb`，图片同时保存到 `docs/report/figures/`。
