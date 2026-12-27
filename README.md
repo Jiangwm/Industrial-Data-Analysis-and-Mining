@@ -66,7 +66,7 @@ conda run -n agents python -m idam.bearing.compare_models
 # 诊断服务（设置见 configs/bearing.toml 的 [diagnosis]，需先训练 svm 分类器与 random_forest 剩余寿命模型）
 # 拟合 Isolation Forest（训练轴承前 10% 的快照），写入 results/bearing/diagnosis/<划分方案>/anomaly_detector/
 conda run -n agents python -m idam.bearing.diagnosis fit
-# 按时间顺序回放测试轴承并打印每步诊断结果，写入 replay_<轴承>.csv、summary.csv 与 anomaly_scores.png
+# 按时间顺序回放测试轴承并打印每步的诊断报告摘要，写入 replay_<轴承>.csv、summary.csv 与 anomaly_scores.png
 conda run -n agents python -m idam.bearing.diagnosis replay Bearing1_3 --every 5
 conda run -n agents python -m idam.bearing.diagnosis replay                       # 回放划分方案的全部测试轴承
 

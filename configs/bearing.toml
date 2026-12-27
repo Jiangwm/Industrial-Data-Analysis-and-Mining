@@ -100,13 +100,16 @@ weight_decay = 1e-4
 n_members = 5
 seed = 42
 
-# 诊断服务（idam.bearing.diagnosis）：Isolation Forest 逐个判断快照是否异常，第一次连续 n_consecutive 个异常快照时
-# 触发失效部位分类与剩余寿命预测。命令行：python -m idam.bearing.diagnosis fit / replay
+# 诊断服务（idam.bearing.diagnosis）：Isolation Forest 逐个判断快照是否异常，连续 n_consecutive 个异常快照时
+# 触发失效部位分类与剩余寿命预测，之后连续 reset_after_normal 个正常快照时复位。命令行：python -m idam.bearing.diagnosis fit / replay
 [diagnosis]
 classifier = "svm"            # 读取 <results_dir>/cls/<split>/<classifier>/model.joblib；须以快照特征表为输入：random_forest、svm、rnn、lstm（不支持 cnn1d）
 rul_model = "random_forest"   # 读取 <results_dir>/rul/<split>/<rul_model>/，用 predictor_path 取没见过该轴承的那一折；区间为各棵树预测的 [rul] quantiles 分位数
                               # （LSTM 的区间只反映随机种子带来的分歧，覆盖率 0.04~0.125，不适合报给用户）
-n_consecutive = 3             # 连续多少个异常快照触发预测；触发后保持（latched），之后的快照即使正常也继续给出预测，直到重新开始回放
+n_consecutive = 3             # 连续多少个异常快照触发预测；异常起始快照序号为这一段的第一个快照
+reset_after_normal = 5        # 触发后连续多少个正常快照复位（0 表示从不复位）；复位后要再有连续 n_consecutive 个异常快照才重新触发。
+                              # 取 5：解除要比触发需要更多证据（> n_consecutive），远短于 [diagnosis.risk] high_duration_min，
+                              # 并大于本次回放中触发后最长的正常间隔（1 个快照，实训报告 5.1 节）
 key_features = ["h_rms", "v_rms", "h_peak", "v_peak", "h_kurtosis", "v_kurtosis"]  # 诊断报告中给出相对健康基线倍数的关键特征
 
 [diagnosis.anomaly]           # 训练数据：训练轴承前 10% 寿命进度的快照，特征按各自健康基线归一化；同轴承按时间划分时按轴承留一
@@ -120,7 +123,8 @@ n_estimators = 200
 random_state = 42
 
 [diagnosis.envelope]          # 包络谱命中故障特征频率（FTF、BPFO、BPFI、BSF）
-tolerance_hz = 2.0            # 第 k 倍频的搜索窗口为 k·理论频率 ±k·tolerance_hz
+tolerance_hz = 2.0            # 第 k 倍频的搜索窗口为 k·f ± k·max(tolerance_hz, rel_tolerance·f)，f 为理论频率
+rel_tolerance = 0.02          # 实测频率比理论值高约 0.6%~1.4%（实训报告 3.3 节）；按 2% 取半宽，+1.4% 的 BPFI 仍在窗口内
 harmonics = 2                 # 证据中列出 1~2 倍频；是否命中只看基频（工况 1 下 3×BSF 与 2×BPFO 只差 1.2 Hz）
 max_freq = 600.0              # 参考水平 = 5 Hz~max_freq 内包络谱幅值的中位数
 min_peak_ratio = 10.0         # 基频处的峰值为局部极大值、且不低于参考水平的 10 倍时算命中

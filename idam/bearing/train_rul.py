@@ -34,7 +34,9 @@ import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 import pandas as pd
 
+from idam.bearing import folds
 from idam.bearing.fit_preprocessor import new_preprocessor
+from idam.bearing.folds import fold_model_path, remove_stale_models
 from idam.bearing.metadata import FAILURE_LOCATION_ZH, get_bearing
 from idam.bearing.preprocessing import FeaturePreprocessor, compute_health_baselines
 from idam.bearing.rul import DEFAULT_QUANTILES, MODELS, RulPredictor, interval_label, rmse, rul_metrics
@@ -44,12 +46,8 @@ from idam.plotting import use_chinese_font
 
 DEFAULT_CONFIG = "configs/bearing.toml"
 ID_COLUMNS = ["bearing_id", "snapshot_index", "life_progress", "rul_min", "rul_norm"]
-SINGLE_MODEL_FILE = "model.joblib"
 EVALUATION_ZH = {"leave_one_bearing_out": "按轴承留一", "single_model": "单模型"}  # metrics.json 的 evaluation
-
-
-def _model_file(held_out: str | None) -> str:
-    return SINGLE_MODEL_FILE if held_out is None else f"model_{held_out}.joblib"
+# 各折模型文件的命名、查找与清理在 idam.bearing.folds；remove_stale_models 从这里导入的调用方（train_rul_lstm）照常可用
 
 
 @dataclass(frozen=True)
@@ -62,7 +60,7 @@ class Fold:
 
     @property
     def model_file(self) -> str:
-        return _model_file(self.held_out)
+        return folds.model_file(self.held_out)
 
     def train_rows(self, table: pd.DataFrame) -> pd.DataFrame:
         return table[table["bearing_id"].isin(self.train_bearings)]
@@ -87,22 +85,12 @@ def plan_folds(scheme: SplitScheme, train_progress: Sequence[float], test_progre
 
 
 def predictor_path(model_dir: Path, bearing_id: str) -> Path:
-    """诊断 bearing_id 时应加载的模型：按轴承留一训练时为留出它的那一折，否则为 model.joblib。
+    """诊断 bearing_id 时应加载的模型：按轴承留一训练时为留出它的那一折，否则为 model.joblib（见 idam.bearing.folds）。
 
     Raises:
         FileNotFoundError: 两者都不存在，例如按轴承留一训练后诊断一个不在任何一折中的轴承。
     """
-    for path in (model_dir / _model_file(bearing_id), model_dir / SINGLE_MODEL_FILE):
-        if path.exists():
-            return path
-    raise FileNotFoundError(f"{model_dir} 中没有可用于 {bearing_id} 的剩余寿命模型（{_model_file(bearing_id)} 或 {SINGLE_MODEL_FILE}）")
-
-
-def remove_stale_models(out_dir: Path, keep: set[str]) -> None:
-    """删除上次以另一种训练方式留下的模型，避免 predictor_path 找到它们。随机森林 / GBR 与 LSTM 共用。"""
-    for path in [out_dir / SINGLE_MODEL_FILE, *out_dir.glob("model_Bearing*.joblib")]:
-        if path.exists() and path.name not in keep:
-            path.unlink()
+    return fold_model_path(model_dir, bearing_id, "剩余寿命模型")
 
 
 def plot_rul_curves(predictions: pd.DataFrame, intervals: list[list[float]], quantiles: Sequence[float], title: str) -> Figure:

@@ -4,6 +4,7 @@
 """
 
 from collections.abc import Sequence
+import math
 
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
@@ -14,7 +15,7 @@ from sklearn.preprocessing import StandardScaler
 
 from idam.bearing.metadata import CONDITIONS, FAILURE_LOCATION_ZH, FS, bearing_fault_frequencies, get_bearing
 from idam.bearing.splits import get_split_scheme
-from idam.bearing.spectrum import envelope_spectrum, one_sided_spectrum
+from idam.bearing.spectrum import envelope_spectrum, envelope_window_peaks, one_sided_spectrum
 from idam.plotting import use_chinese_font
 
 CHANNEL_ZH = ("水平", "竖直")
@@ -77,20 +78,20 @@ def envelope_peaks(
 ) -> pd.DataFrame:
     """包络谱在各故障特征频率及其倍频附近 ±tolerance Hz 内的峰值，以及该峰值相对 5 Hz ~ max_freq 包络谱中位数的倍数。
 
-    行为 FTF/BPFO/BPFI/BSF 与倍频，列为水平、竖直通道的峰值频率与倍数。
+    每个倍频的窗口都是固定的 ±tolerance Hz（不随倍频或频率放大，与诊断依据的窗口不同），峰值搜索与参考水平
+    用 idam.bearing.spectrum.envelope_window_peaks。行为 FTF/BPFO/BPFI/BSF 与倍频，列为水平、竖直通道的峰值频率与倍数。
     """
-    freqs_fault = bearing_fault_frequencies(bearing_id)
-    rows = {}
+    targets = [
+        (f"{k}×{key}（{k * base:.2f} Hz）", k * base)
+        for key, base in bearing_fault_frequencies(bearing_id).items()
+        for k in range(1, harmonics + 1)
+    ]
+    rows = {label: {} for label, _ in targets}
     for col, name in enumerate(CHANNEL_ZH):
-        f, a = envelope_spectrum(signal[:, col], FS)
-        noise = np.median(a[(f > 5) & (f <= max_freq)])
-        for key, base in freqs_fault.items():
-            for k in range(1, harmonics + 1):
-                window = np.abs(f - k * base) <= tolerance
-                i = np.argmax(np.where(window, a, -np.inf))
-                label = f"{k}×{key}（{k * base:.2f} Hz）"
-                rows.setdefault(label, {})[f"{name}峰值频率"] = round(float(f[i]), 2)
-                rows[label][f"{name}倍数"] = round(float(a[i] / noise), 1)
+        peaks = envelope_window_peaks(signal[:, col], FS, [(center, tolerance) for _, center in targets], max_freq)
+        for (label, _), peak in zip(targets, peaks):
+            rows[label][f"{name}峰值频率"] = math.nan if peak.freq_hz is None else round(peak.freq_hz, 2)
+            rows[label][f"{name}倍数"] = math.nan if peak.ratio is None else round(peak.ratio, 1)
     return pd.DataFrame(rows).T
 
 

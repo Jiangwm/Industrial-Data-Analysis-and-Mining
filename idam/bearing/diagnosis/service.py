@@ -1,16 +1,16 @@
 """轴承诊断服务（测试切入点 S2）：给定轴承编号和当前快照序号，返回诊断报告的全部数据字段，不涉及大模型。
 
-流程（每个快照只读取一次，特征、包络谱峰值与异常分数按轴承缓存）：
+流程（每个快照只读取一次，特征、包络谱峰值、命中的故障特征频率与异常分数按轴承缓存）：
 1. 读取快照，提取两通道特征（与快照特征表相同）和包络谱在故障特征频率附近的峰值；
 2. Isolation Forest 给出异常分数，大于阈值判为异常；
-3. 第一次出现连续 n_consecutive（默认 3）个异常快照时触发预测，此后一直保持（latched），直到重新开始回放；
-   异常起始快照序号为这一段的第一个快照；
+3. 出现连续 n_consecutive（默认 3）个异常快照时触发预测，异常起始快照序号为这一段的第一个快照；
+   触发后出现连续 reset_after_normal（默认 5）个正常快照时复位，之后要重新出现连续 n_consecutive 个异常快照才再次触发；
 4. 已触发时才调用失效部位分类器和剩余寿命回归器（用当前快照），风险等级按 RiskRules 确定。
 
 模型通过 ModelLoader 获得，默认的 ResultsModelLoader 从结果目录加载，测试中可注入假模型。
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 from idam.bearing.dataset import load_snapshot, snapshot_features
-from idam.bearing.diagnosis.anomaly import AnomalyDetector, consecutive_counts, detector_path, trigger_start
+from idam.bearing.diagnosis.anomaly import AnomalyDetector, consecutive_counts, detector_path, trigger_starts
 from idam.bearing.diagnosis.evidence import (
     EnvelopeSettings,
     FaultFrequencyMatch,
@@ -39,7 +39,6 @@ DEFAULT_CONFIG = "configs/bearing.toml"
 DEFAULT_KEY_FEATURES = ("h_rms", "v_rms", "h_peak", "v_peak", "h_kurtosis", "v_kurtosis")
 DETECTOR_DIRNAME = "anomaly_detector"
 
-RISK_LEVELS = ("low", "medium", "high")
 RISK_LEVEL_ZH = {"low": "低", "medium": "中", "high": "高"}
 
 # 诊断报告字段的中文名，供渲染报告或提示大模型；失效部位取值的中文名见 idam.bearing.metadata.FAILURE_LOCATION_ZH
@@ -96,6 +95,7 @@ def risk_level(triggered: bool, rul_norm: float | None, duration_min: int | None
 @dataclass(frozen=True)
 class DiagnosisSettings:
     n_consecutive: int = 3
+    reset_after_normal: int = 5   # 触发后连续多少个正常快照复位；0 表示从不复位
     key_features: tuple[str, ...] = DEFAULT_KEY_FEATURES
     risk: RiskRules = RiskRules()
     envelope: EnvelopeSettings = EnvelopeSettings()
@@ -103,13 +103,17 @@ class DiagnosisSettings:
     def __post_init__(self):
         if self.n_consecutive < 1:
             raise ValueError(f"n_consecutive 应为正整数，实际为 {self.n_consecutive}")
+        if self.reset_after_normal < 0:
+            raise ValueError(f"reset_after_normal 应为非负整数，实际为 {self.reset_after_normal}")
 
     @classmethod
     def from_config(cls, section: Mapping) -> "DiagnosisSettings":
         """section 为配置文件的 [diagnosis]，未给出的项取默认值。"""
+        default = cls()
         return cls(
-            n_consecutive=int(section.get("n_consecutive", 3)),
-            key_features=tuple(section.get("key_features", DEFAULT_KEY_FEATURES)),
+            n_consecutive=int(section.get("n_consecutive", default.n_consecutive)),
+            reset_after_normal=int(section.get("reset_after_normal", default.reset_after_normal)),
+            key_features=tuple(section.get("key_features", default.key_features)),
             risk=RiskRules(**section.get("risk", {})),
             envelope=EnvelopeSettings(**section.get("envelope", {})),
         )
@@ -130,8 +134,8 @@ class DiagnosisReport:
     anomaly_score: float
     anomaly_threshold: float
     consecutive_anomalies: int                 # 以当前快照结尾的连续异常快照数
-    triggered: bool                            # 是否已触发失效部位与剩余寿命预测（触发后保持）
-    anomaly_start_index: int | None            # 触发预测的那一段连续异常的第一个快照
+    triggered: bool                            # 是否已触发失效部位与剩余寿命预测（连续 reset_after_normal 个正常快照后复位）
+    anomaly_start_index: int | None            # 当前这次触发的那一段连续异常的第一个快照（复位后重新触发时为新的一段）
     anomaly_duration_min: int | None           # snapshot_index − anomaly_start_index + 1（每分钟一个快照）
     failure_location: str | None               # outer_race / inner_race / cage / compound
     failure_location_confidence: float | None
@@ -163,6 +167,7 @@ class SnapshotEvidence:
     matched_fault_frequencies: dict[str, FaultFrequencyMatch]
     min_peak_ratio: float
     tolerance_hz: float
+    rel_tolerance: float
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -279,7 +284,7 @@ class ResultsModelLoader:
 
 @dataclass
 class _BearingHistory:
-    """一个轴承已读取的快照（快照 1 ~ len(rows)）及其特征、包络谱峰值、异常分数与触发后的预测。"""
+    """一个轴承已读取的快照（快照 1 ~ len(rows)）及其特征、包络谱峰值、命中的故障特征频率、异常分数与触发后的预测。"""
 
     bearing: Bearing
     detector: AnomalyScorer
@@ -287,8 +292,20 @@ class _BearingHistory:
     fault_freqs: dict[str, float]
     rows: list[dict] = field(default_factory=list)
     peaks: list[list[FaultFrequencyPeak]] = field(default_factory=list)
+    matches: list[dict[str, FaultFrequencyMatch]] = field(default_factory=list)
     scores: list[float] = field(default_factory=list)
     predictions: dict[int, tuple[pd.Series, pd.Series]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _AnomalyTrace:
+    """快照 1 ~ k 的异常检测结果，每个数组第 i 项对应第 i + 1 个快照。"""
+
+    scores: np.ndarray
+    threshold: float
+    is_anomalous: np.ndarray                 # scores > threshold
+    consecutive: np.ndarray                  # 以该快照结尾的连续异常快照数
+    trigger_starts: list[int | None]         # 该快照处当前触发段的起点（0 起的位置），未触发为 None
 
 
 class DiagnosisService:
@@ -334,6 +351,7 @@ class DiagnosisService:
 
     def _extend(self, history: _BearingHistory, snapshot_index: int) -> None:
         bearing = history.bearing
+        envelope = self.settings.envelope
         rows, peaks = [], []
         for i in range(len(history.rows) + 1, snapshot_index + 1):
             signal = load_snapshot(self.data_root, bearing.bearing_id, i)
@@ -341,17 +359,22 @@ class DiagnosisService:
                 "bearing_id": bearing.bearing_id, "condition": bearing.condition,
                 "snapshot_index": i, "life_progress": i / bearing.lifetime_min,
             } | snapshot_features(signal))
-            peaks.append(fault_frequency_peaks(signal, history.fault_freqs, settings=self.settings.envelope))
+            peaks.append(fault_frequency_peaks(signal, history.fault_freqs, settings=envelope))
         scores = history.detector.score(pd.DataFrame(rows), history.baseline)
         history.rows.extend(rows)
         history.peaks.extend(peaks)
+        history.matches.extend(match_fault_frequencies(p, envelope.min_peak_ratio) for p in peaks)
         history.scores.extend(float(s) for s in scores)
 
-    def _flags(self, history: _BearingHistory, snapshot_index: int) -> tuple[np.ndarray, float, int | None]:
-        """快照 1 ~ snapshot_index 的 (异常分数, 阈值, 触发段起点位置)。"""
+    def _anomaly_trace(self, history: _BearingHistory, snapshot_index: int) -> _AnomalyTrace:
+        """快照 1 ~ snapshot_index 的异常分数、异常判定、连续异常计数与触发状态。"""
         scores = np.asarray(history.scores[:snapshot_index], dtype=np.float64)
         threshold = float(history.detector.threshold)
-        return scores, threshold, trigger_start(scores > threshold, self.settings.n_consecutive)
+        is_anomalous = scores > threshold
+        return _AnomalyTrace(
+            scores, threshold, is_anomalous, consecutive_counts(is_anomalous),
+            trigger_starts(is_anomalous, self.settings.n_consecutive, self.settings.reset_after_normal),
+        )
 
     def _predict(self, history: _BearingHistory, snapshot_index: int) -> tuple[pd.Series, pd.Series]:
         """当前快照的失效部位与剩余寿命预测（缓存）。"""
@@ -376,8 +399,8 @@ class DiagnosisService:
             FileNotFoundError: 缺少快照文件或模型。
         """
         history = self._history(bearing_id, snapshot_index)
-        scores, threshold, start = self._flags(history, snapshot_index)
-        flags = scores > threshold
+        trace = self._anomaly_trace(history, snapshot_index)
+        start = trace.trigger_starts[-1]
         triggered = start is not None
         start_index = start + 1 if triggered else None
         duration = snapshot_index - start_index + 1 if triggered else None
@@ -393,16 +416,15 @@ class DiagnosisService:
 
         row = history.rows[snapshot_index - 1]
         changes = feature_changes(row, bearing_id, history.baseline, self.settings.key_features)
-        envelope = self.settings.envelope
         return DiagnosisReport(
             bearing_id=bearing_id,
             condition=history.bearing.condition,
             snapshot_index=int(snapshot_index),
             life_progress=float(row["life_progress"]),
-            is_anomalous=bool(flags[-1]),
-            anomaly_score=float(scores[-1]),
-            anomaly_threshold=threshold,
-            consecutive_anomalies=int(consecutive_counts(flags)[-1]),
+            is_anomalous=bool(trace.is_anomalous[-1]),
+            anomaly_score=float(trace.scores[-1]),
+            anomaly_threshold=trace.threshold,
+            consecutive_anomalies=int(trace.consecutive[-1]),
             triggered=triggered,
             anomaly_start_index=start_index,
             anomaly_duration_min=duration,
@@ -414,41 +436,39 @@ class DiagnosisService:
             rul_lower_min=rul.get("rul_lower_min"),
             rul_upper_min=rul.get("rul_upper_min"),
             key_feature_changes={c.feature: c.change for c in changes},
-            matched_fault_frequencies=match_fault_frequencies(history.peaks[snapshot_index - 1], envelope.min_peak_ratio),
+            matched_fault_frequencies=dict(history.matches[snapshot_index - 1]),
             risk_level=risk_level(triggered, rul.get("rul_norm_pred"), duration, self.settings.risk),
         )
 
     def anomaly_curve(self, bearing_id: str, snapshot_index: int) -> pd.DataFrame:
         """快照 1 ~ snapshot_index 每个快照一行：snapshot_index、life_progress、anomaly_score、anomaly_threshold、
-        is_anomalous、consecutive_anomalies、triggered（截至该快照是否已触发）。"""
+        is_anomalous、consecutive_anomalies、triggered（该快照处是否处于触发状态，与 diagnose 的 triggered 相同）。"""
         history = self._history(bearing_id, snapshot_index)
-        scores, threshold, start = self._flags(history, snapshot_index)
-        flags = scores > threshold
-        position = np.arange(snapshot_index)
-        triggered = np.zeros(snapshot_index, dtype=bool) if start is None else position >= start + self.settings.n_consecutive - 1
+        trace = self._anomaly_trace(history, snapshot_index)
+        index = np.arange(1, snapshot_index + 1)
         return pd.DataFrame({
-            "snapshot_index": position + 1,
-            "life_progress": (position + 1) / history.bearing.lifetime_min,
-            "anomaly_score": scores,
-            "anomaly_threshold": threshold,
-            "is_anomalous": flags,
-            "consecutive_anomalies": consecutive_counts(flags),
-            "triggered": triggered,
+            "snapshot_index": index,
+            "life_progress": index / history.bearing.lifetime_min,
+            "anomaly_score": trace.scores,
+            "anomaly_threshold": trace.threshold,
+            "is_anomalous": trace.is_anomalous,
+            "consecutive_anomalies": trace.consecutive,
+            "triggered": np.array([s is not None for s in trace.trigger_starts], dtype=bool),
         })
 
-    def evidence(self, bearing_id: str, snapshot_index: int, features: Sequence[str] | None = None) -> SnapshotEvidence:
-        """第 snapshot_index 个快照的诊断依据；features 默认为 [diagnosis] key_features。"""
+    def evidence(self, bearing_id: str, snapshot_index: int) -> SnapshotEvidence:
+        """第 snapshot_index 个快照的诊断依据，特征为 [diagnosis] key_features。"""
         history = self._history(bearing_id, snapshot_index)
         row = history.rows[snapshot_index - 1]
-        peaks = history.peaks[snapshot_index - 1]
         envelope = self.settings.envelope
         return SnapshotEvidence(
             bearing_id=bearing_id,
             snapshot_index=int(snapshot_index),
             life_progress=float(row["life_progress"]),
-            feature_changes=feature_changes(row, bearing_id, history.baseline, features or self.settings.key_features),
-            fault_frequency_peaks=list(peaks),
-            matched_fault_frequencies=match_fault_frequencies(peaks, envelope.min_peak_ratio),
+            feature_changes=feature_changes(row, bearing_id, history.baseline, self.settings.key_features),
+            fault_frequency_peaks=list(history.peaks[snapshot_index - 1]),
+            matched_fault_frequencies=dict(history.matches[snapshot_index - 1]),
             min_peak_ratio=envelope.min_peak_ratio,
             tolerance_hz=envelope.tolerance_hz,
+            rel_tolerance=envelope.rel_tolerance,
         )

@@ -7,13 +7,14 @@
 
 fit：用训练轴承前 10% 寿命进度的快照（特征按各自健康基线归一化）拟合 Isolation Forest，设置读自 [diagnosis.anomaly]。
 训练轴承也是测试轴承时（同轴承按时间划分）按轴承留一，每个轴承一折，命名同剩余寿命模型。
-replay：用 DiagnosisService 依次诊断第 1 ~ N 个快照，每 --every 步及触发、风险等级变化时打印一行。
+replay：用 DiagnosisService 依次诊断第 1 ~ N 个快照，每 --every 步及触发或复位、风险等级变化时打印一行。
 输出到 <results_dir>/diagnosis/<split>/：
     anomaly_detector/model_<轴承>.joblib 或 model.joblib   AnomalyDetector，诊断时用 detector_path 取没见过该轴承的那一折
     anomaly_detector.json        各折的训练轴承、训练快照数、阈值与训练分数范围
-    replay_<轴承>.csv            每个快照一行：诊断报告的标量字段、命中的故障特征频率、各故障特征频率基频处的峰值倍数、
-                                 关键特征相对健康基线的变化，以及真实失效部位与剩余寿命（只用于评估，不进入诊断报告）
-    summary.csv                  目录中全部回放的汇总：触发点、触发时的失效部位与剩余寿命对比真实值、风险等级变化
+    replay_<轴承>.csv            每个快照一行：诊断报告的标量字段、命中的故障特征频率（possible_harmonics 列出可能只是
+                                 FTF 倍频的命中）、各故障特征频率基频处的峰值倍数、关键特征相对健康基线的变化，
+                                 以及真实失效部位与剩余寿命（只用于评估，不进入诊断报告）
+    summary.csv                  目录中全部回放的汇总：触发点与触发、复位次数，触发时的失效部位与剩余寿命对比真实值、风险等级变化
     anomaly_scores.png           各轴承异常分数随时间变化，标出阈值、异常起始与触发点、风险等级
 """
 
@@ -31,7 +32,7 @@ import numpy as np
 import pandas as pd
 
 from idam.bearing.dataset import build_snapshot_table
-from idam.bearing.diagnosis.anomaly import AnomalyDetector, trigger_start
+from idam.bearing.diagnosis.anomaly import AnomalyDetector, trigger_starts
 from idam.bearing.diagnosis.service import (
     DEFAULT_CONFIG,
     DETECTOR_DIRNAME,
@@ -40,10 +41,11 @@ from idam.bearing.diagnosis.service import (
     DiagnosisService,
     diagnosis_dir,
 )
+from idam.bearing.folds import remove_stale_models
 from idam.bearing.metadata import FAILURE_LOCATION_ZH, get_bearing
-from idam.bearing.preprocessing import HEALTH_PROGRESS, feature_columns
+from idam.bearing.preprocessing import HEALTH_PROGRESS, compute_health_baselines
 from idam.bearing.splits import SPLIT_SCHEMES, SplitScheme, get_split_scheme
-from idam.bearing.train_rul import EVALUATION_ZH, plan_folds, remove_stale_models
+from idam.bearing.train_rul import EVALUATION_ZH, plan_folds
 from idam.config import load_config, project_path
 from idam.plotting import use_chinese_font
 
@@ -61,7 +63,7 @@ def fit_detectors(config: dict, scheme: SplitScheme) -> dict:
     params = config.get("diagnosis", {}).get("anomaly", {})
     bearings = list(dict.fromkeys(scheme.train_bearings + scheme.test_bearings))
     health = build_snapshot_table(data_root, bearings, HEALTH_PROGRESS)
-    baselines = health.groupby("bearing_id")[feature_columns(health)].mean()  # 同 compute_health_baselines
+    baselines = compute_health_baselines(data_root, bearings)
     # 训练窗口（前 10%）与回放窗口（全寿命）重叠，训练轴承也是测试轴承时按轴承留一
     folds = plan_folds(scheme, HEALTH_PROGRESS, FULL_LIFE)
     out_dir = diagnosis_dir(results_dir, scheme.name)
@@ -110,6 +112,10 @@ def replay_row(report: DiagnosisReport, service: DiagnosisService) -> dict:
     """回放 CSV 的一行：诊断报告的标量字段 + 命中频率 + 基频峰值倍数 + 关键特征变化 + 真实值。"""
     row = {k: v for k, v in report.to_dict().items() if not isinstance(v, dict)}
     row["matched_fault_frequencies"] = ";".join(report.matched_fault_frequencies)
+    row["possible_harmonics"] = ";".join(
+        f"{name}={m.harmonic_order}×{m.possibly_harmonic_of}"
+        for name, m in report.matched_fault_frequencies.items() if m.possibly_harmonic_of
+    )
     evidence = service.evidence(report.bearing_id, report.snapshot_index)
     for peak in evidence.fault_frequency_peaks:
         if peak.order == 1:
@@ -125,7 +131,7 @@ def replay_row(report: DiagnosisReport, service: DiagnosisService) -> dict:
 def replay_bearing(service: DiagnosisService, bearing_id: str, every: int = 1, echo: Callable[[str], None] = print) -> pd.DataFrame:
     """按时间顺序诊断 bearing_id 的全部快照，返回每个快照一行的回放表。
 
-    第 1 个、每 every 个、最后一个快照，以及触发和风险等级变化的快照打印一行。
+    第 1 个、每 every 个、最后一个快照，以及触发或复位、风险等级变化的快照打印一行。
     """
     if every < 1:
         raise ValueError(f"--every 应为正整数，实际为 {every}")
@@ -141,18 +147,22 @@ def replay_bearing(service: DiagnosisService, bearing_id: str, every: int = 1, e
     return pd.DataFrame(rows)
 
 
-def _first(rows: pd.DataFrame, column: str = "snapshot_index"):
-    return rows[column].iloc[0] if len(rows) else None
+def _first_snapshot_index(rows: pd.DataFrame) -> int | None:
+    """rows（按快照序号排列）中第一行的快照序号；rows 为空时为 None。"""
+    return int(rows["snapshot_index"].iloc[0]) if len(rows) else None
 
 
 def _onset(flags: pd.Series, n_consecutive: int) -> int | None:
     """flags（按快照序号排列，从第 1 个快照起）第一次连续 n_consecutive 个为 True 的起始快照序号。"""
-    start = trigger_start(flags.to_numpy(), n_consecutive)
+    start = next((s for s in trigger_starts(flags.to_numpy(), n_consecutive) if s is not None), None)
     return None if start is None else start + 1
 
 
 def summarize_replay(replay: pd.DataFrame, n_consecutive: int = 3) -> dict:
     """一个轴承回放结果的汇总，字段见 summary.csv。
+
+    触发点、异常起始与“触发时”的各项取第一次触发；复位后可能再次触发，n_triggers、n_resets 为触发、复位次数，
+    last_trigger_index 为最后一次触发的快照。“after_trigger”的统计取全部处于触发状态的快照。
 
     退化起始的两个参考（与异常检测无关，只用水平通道 RMS 相对健康基线的倍数）：
     - rms_3sigma_onset：3σ 准则（docs/XJTU-SY/03_analysis_and_modeling_guide.md 2.1 节），前 10% 快照的均值 + 3 倍标准差，
@@ -164,8 +174,11 @@ def summarize_replay(replay: pd.DataFrame, n_consecutive: int = 3) -> dict:
     truth = bearing.failure_location
     out = {"bearing_id": bearing.bearing_id, "lifetime_min": bearing.lifetime_min, "true_failure_location": truth}
 
-    triggered = replay[replay["triggered"]]
-    trigger = triggered.iloc[0] if len(triggered) else None
+    is_triggered = replay["triggered"].astype(bool)
+    was_triggered = is_triggered.shift(fill_value=False)
+    triggers = replay[is_triggered & ~was_triggered]
+    triggered = replay[is_triggered]
+    trigger = triggers.iloc[0] if len(triggers) else None
     start = None if trigger is None else int(trigger["anomaly_start_index"])
     out |= {
         "anomaly_threshold": float(replay["anomaly_threshold"].iloc[0]),
@@ -174,6 +187,9 @@ def summarize_replay(replay: pd.DataFrame, n_consecutive: int = 3) -> dict:
         "anomaly_start_progress": None if start is None else start / bearing.lifetime_min,
         "trigger_index": None if trigger is None else int(trigger["snapshot_index"]),
         "trigger_progress": None if trigger is None else float(trigger["life_progress"]),
+        "n_triggers": len(triggers),
+        "n_resets": int((~is_triggered & was_triggered).sum()),
+        "last_trigger_index": None if trigger is None else int(triggers["snapshot_index"].iloc[-1]),
     }
 
     change = f"change_{REFERENCE_FEATURE}"
@@ -204,8 +220,8 @@ def summarize_replay(replay: pd.DataFrame, n_consecutive: int = 3) -> dict:
             "matched_at_trigger": trigger["matched_fault_frequencies"] if isinstance(trigger["matched_fault_frequencies"], str) else "",
         }
     for level in ("medium", "high"):
-        index = _first(replay[replay["risk_level"] == level])
-        out[f"first_{level}_index"] = None if index is None else int(index)
+        index = _first_snapshot_index(replay[replay["risk_level"] == level])
+        out[f"first_{level}_index"] = index
         out[f"first_{level}_progress"] = None if index is None else index / bearing.lifetime_min
     first_high = out["first_high_index"]
     out["true_rul_at_first_high"] = None if first_high is None else bearing.lifetime_min - first_high
@@ -237,13 +253,17 @@ def plot_anomaly_scores(replays: dict[str, pd.DataFrame], title: str) -> Figure:
                            label=f"风险{RISK_LEVEL_ZH[level]}" if i == 0 else None)
         ax.plot(x, replay["anomaly_score"], color="tab:blue", lw=1.2, label="异常分数")
         ax.axhline(replay["anomaly_threshold"].iloc[0], color="tab:blue", ls="--", lw=1, label="阈值")
-        triggered = replay[replay["triggered"]]
+        is_triggered = replay["triggered"].astype(bool)
+        triggers = replay[is_triggered & ~is_triggered.shift(fill_value=False)]  # 每次触发（复位后可能再次触发）
         name = f"{bearing_id}（{FAILURE_LOCATION_ZH[bearing.failure_location]}，{bearing.lifetime_min} min）"
-        if len(triggered):
-            trigger, start = int(triggered["snapshot_index"].iloc[0]), int(triggered["anomaly_start_index"].iloc[0])
-            ax.axvline(start, color="black", ls=":", lw=1, label="异常起始")
-            ax.axvline(trigger, color="black", lw=1.2, label="触发预测")
-            name += f"\n第 {trigger} 个快照触发（{trigger / bearing.lifetime_min:.0%}）"
+        for i, (trigger, start) in enumerate(zip(triggers["snapshot_index"], triggers["anomaly_start_index"])):
+            ax.axvline(int(start), color="black", ls=":", lw=1, label="异常起始" if i == 0 else None)
+            ax.axvline(int(trigger), color="black", lw=1.2, label="触发预测" if i == 0 else None)
+        if len(triggers):
+            first = int(triggers["snapshot_index"].iloc[0])
+            n_resets = int((~is_triggered & is_triggered.shift(fill_value=False)).sum())
+            name += f"\n第 {first} 个快照触发（{first / bearing.lifetime_min:.0%}）"
+            name += f"，复位 {n_resets} 次" if n_resets else ""
         else:
             name += "\n未触发"
         ax.set(title=name, xlabel="快照序号（已运行分钟）", ylabel="异常分数", xlim=(1, bearing.lifetime_min))
@@ -292,9 +312,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m idam.bearing.diagnosis", description="轴承诊断服务：拟合异常检测模型、回放测试轴承")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("fit", parents=[common], help="用训练轴承前 10%% 的快照拟合 Isolation Forest")
-    replay = commands.add_parser("replay", parents=[common], help="按时间顺序回放测试轴承并打印每步诊断结果")
+    replay = commands.add_parser("replay", parents=[common], help="按时间顺序回放测试轴承并打印每步的诊断报告摘要")
     replay.add_argument("bearings", nargs="*", help="要回放的轴承，默认为划分方案的全部测试轴承")
-    replay.add_argument("--every", type=int, default=1, help="每隔多少个快照打印一行（触发与风险等级变化时总会打印）")
+    replay.add_argument("--every", type=int, default=1, help="每隔多少个快照打印一行（触发或复位、风险等级变化时总会打印）")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)

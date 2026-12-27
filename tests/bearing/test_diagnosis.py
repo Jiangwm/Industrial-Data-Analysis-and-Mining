@@ -1,13 +1,13 @@
-"""S2 诊断服务：注入假模型与合成快照，检查触发规则、未触发时不预测、异常起始、触发后保持、风险等级、
-剩余寿命换算、包络谱命中故障特征频率与返回字段。不依赖本地数据集、GPU 与大模型。"""
+"""S2 诊断服务：注入假模型与合成快照，检查触发规则、未触发时不预测、异常起始、触发后的复位与重新触发、风险等级、
+剩余寿命换算、包络谱命中故障特征频率（含相对频率容差与 FTF 倍频提示）与返回字段。不依赖本地数据集、GPU 与大模型。"""
 
+from dataclasses import asdict
 import json
 
 import numpy as np
 import pandas as pd
 import pytest
 
-import idam.bearing.diagnosis.service as service_module
 from idam.bearing.classifier import probability_frame
 from idam.bearing.diagnosis import (
     FIELD_LABELS_ZH,
@@ -20,7 +20,7 @@ from idam.bearing.diagnosis import (
     fault_frequency_peaks,
     match_fault_frequencies,
     risk_level,
-    trigger_start,
+    trigger_starts,
 )
 from idam.bearing.metadata import CONDITIONS, FAILURE_LOCATIONS, FS, SNAPSHOT_SAMPLES, fault_frequencies
 from idam.bearing.preprocessing import compute_health_baselines
@@ -186,18 +186,58 @@ def test_anomaly_start_is_the_first_snapshot_of_the_triggering_run(make_service)
     assert (report.anomaly_start_index, report.anomaly_duration_min) == (8, 3)
 
 
-def test_trigger_stays_latched_after_anomalies_stop(make_service):
-    service, loader = make_service(anomalous={5, 6, 7, 20, 21, 22, 23})
+def test_trigger_resets_after_enough_normal_snapshots_and_retriggers_on_a_new_run(make_service):
+    # 第 5~7 个异常触发；第 8~12 个连续 5 个正常时复位；第 20~22 个再次连续异常时重新触发
+    service, loader = make_service(anomalous={5, 6, 7, 20, 21, 22}, settings=DiagnosisSettings(reset_after_normal=5))
 
-    normal = service.diagnose(BEARING, 8)
-    assert not normal.is_anomalous and normal.consecutive_anomalies == 0
-    assert normal.triggered and (normal.anomaly_start_index, normal.anomaly_duration_min) == (5, 4)
-    assert normal.failure_location == "inner_race" and normal.rul_pred_min == pytest.approx(8)
-    assert service.diagnose(BEARING, 19).triggered
-    # 之后新的一段异常不改变起点
-    later = service.diagnose(BEARING, 23)
-    assert (later.anomaly_start_index, later.anomaly_duration_min, later.consecutive_anomalies) == (5, 19, 4)
-    assert trigger_start([True, True, True, False, True, True, True], 3) == 0
+    held = service.diagnose(BEARING, 11)  # 只有 4 个正常快照，仍处于触发状态
+    assert not held.is_anomalous and held.consecutive_anomalies == 0
+    assert held.triggered and (held.anomaly_start_index, held.anomaly_duration_min) == (5, 7)
+    assert held.failure_location == "inner_race" and held.rul_pred_min == pytest.approx(11)
+
+    reset = service.diagnose(BEARING, 12)
+    assert not reset.triggered
+    assert reset.anomaly_start_index is None and reset.anomaly_duration_min is None
+    for name in ("failure_location", "failure_location_confidence", "failure_location_probabilities",
+                 "rul_norm_pred", "rul_pred_min", "rul_lower_min", "rul_upper_min"):
+        assert getattr(reset, name) is None, name
+    assert reset.risk_level == "low"
+    assert not service.diagnose(BEARING, 21).triggered  # 复位后只有 2 个连续异常
+
+    again = service.diagnose(BEARING, 22)
+    assert again.triggered and again.consecutive_anomalies == 3
+    assert (again.anomaly_start_index, again.anomaly_duration_min) == (20, 3)  # 起点为新的一段，持续时间从它算起
+    # 复位后的快照不调用分类器与回归器
+    assert loader.classifier_model.calls == [[11], [22]] and loader.rul.calls == [[11], [22]]
+
+    curve = service.anomaly_curve(BEARING, 25)
+    assert curve["triggered"].tolist() == [7 <= k <= 11 or k >= 22 for k in range(1, 26)]
+
+
+def test_fewer_normal_snapshots_than_reset_after_normal_keep_the_trigger(make_service):
+    # 第 8~11 个只有 4 个正常，少于 5：不复位，之后新的异常段也不改变起点
+    service, _ = make_service(anomalous={5, 6, 7, 12, 13}, settings=DiagnosisSettings(reset_after_normal=5))
+
+    assert all(service.diagnose(BEARING, k).triggered for k in range(7, 18))
+    later = service.diagnose(BEARING, 13)
+    assert (later.anomaly_start_index, later.anomaly_duration_min, later.consecutive_anomalies) == (5, 9, 2)
+    assert not service.diagnose(BEARING, 18).triggered  # 第 14~18 个连续 5 个正常
+
+    never, _ = make_service(anomalous={5, 6, 7}, settings=DiagnosisSettings(reset_after_normal=0))  # 0：从不复位
+    last = never.diagnose(BEARING, LIFETIME)
+    assert last.triggered and (last.anomaly_start_index, last.anomaly_duration_min) == (5, LIFETIME - 4)
+
+
+def test_trigger_starts_rule():
+    T, F = True, False
+    assert trigger_starts([T, T, T, F, T, F, F, T, T, T], 3, reset_after_normal=2) == [
+        None, None, 0, 0, 0, 0, None, None, None, 7]
+    assert trigger_starts([T, T, T, F, F, F, T, T, T], 3) == [None, None, 0, 0, 0, 0, 0, 0, 0]  # 默认从不复位
+    assert trigger_starts([T, T, F, T, T, T], 3, reset_after_normal=1) == [None, None, None, None, None, 3]
+    with pytest.raises(ValueError):
+        trigger_starts([T], 0)
+    with pytest.raises(ValueError):
+        DiagnosisSettings(reset_after_normal=-1)
 
 
 def test_anomaly_curve_marks_scores_runs_and_trigger(make_service):
@@ -223,24 +263,26 @@ def test_result_depends_only_on_snapshots_up_to_k(make_service):
     pd.testing.assert_frame_equal(service.anomaly_curve(BEARING, 9), fresh.anomaly_curve(BEARING, 9))
 
 
-def test_each_snapshot_is_read_once_during_replay(make_service, monkeypatch):
-    reads = []
-    original = service_module.load_snapshot
-
-    def counting(data_root, bearing_id, snapshot_index):
-        reads.append(snapshot_index)
-        return original(data_root, bearing_id, snapshot_index)
-
-    monkeypatch.setattr(service_module, "load_snapshot", counting)
+def test_each_snapshot_file_is_read_only_at_its_own_step(make_service, bearing):
+    # 在线回放：每诊断完一个快照，就把它的文件改写成幅值大 100 倍的信号。之后的查询若重新读取更早的快照，
+    # 关键特征倍数会随之改变
     service, _ = make_service(anomalous=set(range(30, 53)))
+    bearing_dir = bearing / "35Hz12kN" / BEARING
+    reports, evidence = {}, {}
 
     for k in range(1, LIFETIME + 1):
-        service.diagnose(BEARING, k)
-        service.evidence(BEARING, k)
-    service.anomaly_curve(BEARING, LIFETIME)
-    service.diagnose(BEARING, 10)
+        reports[k] = service.diagnose(BEARING, k).to_dict()
+        evidence[k] = service.evidence(BEARING, k).to_dict()
+        h, v = noise(k)
+        np.savetxt(bearing_dir / f"{k}.csv", 100 * np.column_stack([h, v]), delimiter=",",
+                   header="Horizontal_vibration_signals,Vertical_vibration_signals", comments="")
 
-    assert reads == list(range(1, LIFETIME + 1))
+    for k in (1, 10, 30, LIFETIME):
+        assert service.diagnose(BEARING, k).to_dict() == reports[k]
+        assert service.evidence(BEARING, k).to_dict() == evidence[k]
+    assert len(service.anomaly_curve(BEARING, LIFETIME)) == LIFETIME
+    fresh, _ = make_service(anomalous=set(range(30, 53)))  # 新的服务读到改写后的文件，结果不同
+    assert fresh.diagnose(BEARING, 10).key_feature_changes != reports[10]["key_feature_changes"]
 
 
 def test_snapshot_index_out_of_range_is_rejected(make_service):
@@ -269,14 +311,18 @@ def test_risk_level_rules(triggered, rul_norm, duration, expected):
 def test_project_config_sets_the_documented_rules():
     settings = DiagnosisSettings.from_config(load_config("configs/bearing.toml")["diagnosis"])
 
-    assert settings.n_consecutive == 3
+    assert (settings.n_consecutive, settings.reset_after_normal) == (3, 5)
+    assert settings == DiagnosisSettings.from_config({})  # 配置值与默认值相同
     assert settings.risk == RiskRules(high_rul_norm=0.10, high_duration_min=30)
-    assert settings.envelope == EnvelopeSettings(tolerance_hz=2.0, harmonics=2, max_freq=600.0, min_peak_ratio=10.0)
+    assert settings.envelope == EnvelopeSettings(
+        tolerance_hz=2.0, rel_tolerance=0.02, harmonics=2, max_freq=600.0, min_peak_ratio=10.0,
+    )
 
 
 def test_service_applies_configured_risk_rules(make_service):
-    default, _ = make_service(anomalous={1, 2, 3}, rul=FakeRul(y_hat=0.15))
-    strict, _ = make_service(anomalous={1, 2, 3}, rul=FakeRul(y_hat=0.15),
+    always = set(range(1, LIFETIME + 1))  # 每个快照都异常，触发后不复位
+    default, _ = make_service(anomalous=always, rul=FakeRul(y_hat=0.15))
+    strict, _ = make_service(anomalous=always, rul=FakeRul(y_hat=0.15),
                              settings=DiagnosisSettings.from_config({"risk": {"high_rul_norm": 0.2, "high_duration_min": 10}}))
 
     assert [default.diagnose(BEARING, k).risk_level for k in (2, 3, 29, 30)] == ["low", "medium", "medium", "high"]
@@ -290,7 +336,7 @@ def test_service_applies_configured_risk_rules(make_service):
 def test_service_converts_normalized_rul_to_minutes_with_clip(make_service, y_hat, expected_norm, factor):
     # 真实的 RulPredictor（预处理器与森林为假）：剩余寿命 = ŷ/(1−ŷ)·Pₜ，ŷ 截断到 0.99，Pₜ 为快照序号
     predictor = RulPredictor("fake", ZeroPreprocessor(), ConstantForest(y_hat))
-    service, _ = make_service(anomalous={1, 2, 3}, rul=predictor)
+    service, _ = make_service(anomalous=set(range(1, LIFETIME + 1)), rul=predictor)
 
     for k in (3, 40):
         report = service.diagnose(BEARING, k)
@@ -326,11 +372,45 @@ def test_periodic_impulses_match_their_fault_frequency_only(fault):
     assert hit.theoretical_hz == pytest.approx(freqs[fault])
     assert abs(hit.measured_hz - freqs[fault]) <= FS / SNAPSHOT_SAMPLES
     assert hit.second_harmonic_ratio >= 10
+    assert hit.possibly_harmonic_of is None and hit.harmonic_order is None
     assert len(peaks) == 8 and {(p.name, p.order) for p in peaks} == {(n, k) for n in freqs for k in (1, 2)}
     if fault == "BSF":
-        # 3×BSF（216.99 Hz）落在 2×BPFO（215.81 ± 4 Hz）的窗口内：只看基频，才不会误判为外圈
+        # 3×BSF（216.99 Hz）落在 2×BPFO（215.81 ± 4.3 Hz）的窗口内：只看基频，才不会误判为外圈
         second_bpfo = next(p for p in peaks if (p.name, p.order) == ("BPFO", 2))
         assert second_bpfo.peak_ratio >= 10 and "BPFO" not in matched
+
+
+@pytest.mark.parametrize("condition", sorted(CONDITIONS))
+def test_bpfi_measured_above_theory_still_matches_bpfi(condition):
+    # 3.3 节：实测故障频率比理论值高约 0.6%~1.4%。按 +1.4% 的 BPFI（172/184/197 Hz → 174.5/187.0/199.4 Hz）冲击，
+    # 偏差 2.4~2.8 Hz 超出固定的 ±2 Hz，但在 ±2% 的窗口内
+    freqs = fault_frequencies(CONDITIONS[condition].shaft_freq)
+    shifted = 1.014 * freqs["BPFI"]
+    signal = np.column_stack([impulse_train(shifted), np.random.default_rng(1).normal(scale=0.05, size=SNAPSHOT_SAMPLES)])
+
+    matched = match_fault_frequencies(fault_frequency_peaks(signal, freqs, FS, EnvelopeSettings()), min_peak_ratio=10.0)
+
+    assert list(matched) == ["BPFI"]
+    assert matched["BPFI"].measured_hz == pytest.approx(shifted, abs=FS / SNAPSHOT_SAMPLES)
+    assert shifted - freqs["BPFI"] > 2.0
+    fixed = EnvelopeSettings(rel_tolerance=0.0)  # 只用固定的 ±2 Hz 时，峰在窗口外，窗口边缘不是局部极大值
+    assert "BPFI" not in match_fault_frequencies(fault_frequency_peaks(signal, freqs, FS, fixed), min_peak_ratio=10.0)
+
+
+def test_cage_impulses_mark_the_bpfo_match_as_a_possible_ftf_harmonic():
+    # 本试验轴承 BPFO = 8 × FTF：保持架（FTF）冲击序列的第 8 倍频正好落在 BPFO 上
+    freqs = fault_frequencies(CONDITIONS["35Hz12kN"].shaft_freq)
+    assert freqs["BPFO"] == pytest.approx(8 * freqs["FTF"])
+    signal = np.column_stack([impulse_train(freqs["FTF"]), np.random.default_rng(1).normal(scale=0.05, size=SNAPSHOT_SAMPLES)])
+
+    matched = match_fault_frequencies(fault_frequency_peaks(signal, freqs, FS, EnvelopeSettings()), min_peak_ratio=10.0)
+
+    assert {"FTF", "BPFO"} <= set(matched) and "BSF" not in matched
+    assert matched["FTF"].possibly_harmonic_of is None
+    assert (matched["BPFO"].possibly_harmonic_of, matched["BPFO"].harmonic_order) == ("FTF", 8)
+    assert all(m.possibly_harmonic_of == "FTF" for name, m in matched.items() if name != "FTF")
+    data = json.loads(json.dumps({name: asdict(m) for name, m in matched.items()}, allow_nan=False))
+    assert data["BPFO"]["possibly_harmonic_of"] == "FTF"
 
 
 def test_noise_matches_no_fault_frequency():

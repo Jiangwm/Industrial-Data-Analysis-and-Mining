@@ -75,7 +75,7 @@ def degrading(bearing_id: str):
 
 @pytest.fixture(scope="module")
 def run(module_data_root, module_write_bearing, tmp_path_factory):
-    """训练分类器与剩余寿命模型后运行 fit 与 replay，返回 (配置路径, 诊断结果目录, replay 的打印输出)。"""
+    """训练分类器与剩余寿命模型后运行 fit 与 replay，返回 (配置路径, 诊断服务的结果目录, replay 的打印输出)。"""
     for bearing_id in CONDITION_1:
         module_write_bearing(bearing_id, signal=degrading(bearing_id))
     tmp = tmp_path_factory.mktemp("diagnosis")
@@ -124,7 +124,7 @@ def test_replay_writes_one_row_per_snapshot_matching_the_service(run):
     before = replay[replay["snapshot_index"] < trigger]
     assert before["failure_location"].isna().all() and before["rul_pred_min"].isna().all()
     assert triggered["failure_location"].notna().all() and triggered["rul_pred_min"].notna().all()
-    assert (triggered["snapshot_index"].diff().dropna() == 1).all()  # 触发后保持
+    assert (triggered["snapshot_index"].diff().dropna() == 1).all()  # 合成数据退化后一直异常，触发后没有复位
     for column in ("peak_ratio_BPFO", "change_h_rms", "anomaly_score", "risk_level", "matched_fault_frequencies"):
         assert column in replay
 
@@ -146,6 +146,7 @@ def test_replay_summary_and_figure(run):
     row = summary.iloc[0]
     trigger = replay[replay["triggered"]].iloc[0]
     assert row["trigger_index"] == trigger["snapshot_index"]
+    assert (row["n_triggers"], row["n_resets"], row["last_trigger_index"]) == (1, 0, trigger["snapshot_index"])
     assert row["true_rul_at_trigger"] == 52 - trigger["snapshot_index"]
     assert row["rul_pred_at_trigger"] == pytest.approx(trigger["rul_pred_min"])
     assert row["pred_location_at_trigger"] == trigger["failure_location"]
@@ -186,6 +187,7 @@ def test_summarize_replay_compares_trigger_with_truth_and_reference_onsets():
     s = summarize_replay(pd.DataFrame(rows))
 
     assert (s["anomaly_start_index"], s["trigger_index"]) == (35, 37)
+    assert (s["n_triggers"], s["n_resets"], s["last_trigger_index"]) == (1, 0, 37)
     assert s["trigger_progress"] == pytest.approx(37 / 52)
     assert s["n_anomalous_before_start"] == 1
     assert (s["rms_3sigma_onset_index"], s["rms_double_onset_index"]) == (30, 40)
@@ -196,3 +198,30 @@ def test_summarize_replay_compares_trigger_with_truth_and_reference_onsets():
     assert (s["first_medium_index"], s["first_high_index"], s["true_rul_at_first_high"]) == (37, 45, 7)
     assert s["risk_level_changes"] == 2 and s["n_high"] == 8
     assert s["matched_at_trigger"] == "BPFO"
+
+
+def test_summarize_replay_counts_resets_and_keeps_the_first_trigger():
+    # 第 10~14 个触发（起始第 8 个），第 15 个复位；第 30 个起再次触发（起始第 28 个）
+    rows = []
+    for k in range(1, 53):
+        start = 8 if 10 <= k <= 14 else (28 if k >= 30 else None)
+        triggered = start is not None
+        rows.append({
+            "bearing_id": "Bearing1_5", "snapshot_index": k, "life_progress": k / 52, "anomaly_threshold": 0.5,
+            "is_anomalous": 8 <= k <= 12 or k >= 28, "triggered": triggered, "anomaly_start_index": start,
+            "failure_location": "outer_race" if k < 30 and triggered else ("compound" if triggered else None),
+            "failure_location_confidence": 0.8 if triggered else None,
+            "rul_pred_min": 20.0 if triggered else None, "rul_lower_min": 10.0 if triggered else None,
+            "rul_upper_min": 40.0 if triggered else None,
+            "risk_level": "medium" if triggered else "low", "matched_fault_frequencies": "",
+            "true_failure_location": "compound", "true_rul_min": 52 - k,
+        })
+
+    s = summarize_replay(pd.DataFrame(rows))
+
+    assert (s["anomaly_start_index"], s["trigger_index"], s["pred_location_at_trigger"]) == (8, 10, "outer_race")
+    assert (s["n_triggers"], s["n_resets"], s["last_trigger_index"]) == (2, 1, 30)
+    assert s["n_anomalous_before_start"] == 0
+    # 触发期间的快照：第 10~14 个（外圈）与第 30~52 个（复合故障）
+    assert s["location_accuracy_after_trigger"] == pytest.approx(23 / 28)
+    assert s["risk_level_changes"] == 3

@@ -27,7 +27,8 @@ def feature_columns(table: pd.DataFrame) -> list[str]:
     return [c for c in table.columns if c.startswith(prefixes)]
 
 
-def _is_signed(column: str) -> bool:
+def is_signed_feature(column: str) -> bool:
+    """特征列（如 h_skewness）是否有正有负、相对零点对称：这类特征相对健康基线取差值，其余取倍数。"""
     return column.split("_", 1)[1] in SIGNED_FEATURES
 
 
@@ -63,7 +64,7 @@ def normalize_by_baseline(table: pd.DataFrame, baselines: pd.DataFrame) -> pd.Da
     columns = feature_columns(table)
     base = baselines.loc[table["bearing_id"], columns].to_numpy()
     values = table[columns].to_numpy(dtype=np.float64)
-    signed = np.array([_is_signed(c) for c in columns])
+    signed = np.array([is_signed_feature(c) for c in columns])
     with np.errstate(divide="ignore", invalid="ignore"):
         ratio = np.where(base != 0, values / base, np.nan)
     out = table.copy()

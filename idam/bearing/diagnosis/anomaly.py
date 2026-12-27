@@ -1,4 +1,4 @@
-"""异常检测：按健康基线归一化的快照特征 + Isolation Forest，以及“连续 n 个异常快照”的触发规则。"""
+"""异常检测：按健康基线归一化的快照特征 + Isolation Forest，以及触发与复位规则。"""
 
 from collections.abc import Sequence
 from pathlib import Path
@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
 
+from idam.bearing.folds import fold_model_path
 from idam.bearing.preprocessing import normalize_by_baseline
 
 # 默认的异常检测特征：两个通道的幅值（RMS、峰值）、冲击性（峭度）与三个频带能量，即 3.3 节中随退化变化的特征。
@@ -18,27 +19,16 @@ DEFAULT_FEATURES = tuple(
     for name in ("rms", "peak", "kurtosis", "band_0_1k_energy", "band_1_3k_energy", "band_3_6k_energy")
     for channel in ("h", "v")
 )
-SINGLE_MODEL_FILE = "model.joblib"
-
-
-def model_file(held_out: str | None) -> str:
-    """按轴承留一时第 held_out 折的模型文件名，与剩余寿命模型（idam.bearing.train_rul）的命名相同。"""
-    return SINGLE_MODEL_FILE if held_out is None else f"model_{held_out}.joblib"
 
 
 def detector_path(model_dir: Path, bearing_id: str) -> Path:
-    """诊断 bearing_id 时应加载的异常检测模型：按轴承留一训练时为留出它的那一折，否则为 model.joblib。
+    """诊断 bearing_id 时应加载的异常检测模型：按轴承留一训练时为留出它的那一折，否则为 model.joblib
+    （命名与剩余寿命模型相同，见 idam.bearing.folds）。
 
     Raises:
         FileNotFoundError: 两者都不存在。
     """
-    for path in (model_dir / model_file(bearing_id), model_dir / SINGLE_MODEL_FILE):
-        if path.exists():
-            return path
-    raise FileNotFoundError(
-        f"{model_dir} 中没有可用于 {bearing_id} 的异常检测模型（{model_file(bearing_id)} 或 {SINGLE_MODEL_FILE}），"
-        "请先运行 python -m idam.bearing.diagnosis fit"
-    )
+    return fold_model_path(model_dir, bearing_id, "异常检测模型", "请先运行 python -m idam.bearing.diagnosis fit")
 
 
 class AnomalyDetector:
@@ -124,12 +114,30 @@ def consecutive_counts(flags: Sequence[bool]) -> np.ndarray:
     return counts
 
 
-def trigger_start(flags: Sequence[bool], n_consecutive: int) -> int | None:
-    """第一段连续 n_consecutive 个 True 的起点（0 起的位置）；没有这样的段时返回 None。
+def trigger_starts(flags: Sequence[bool], n_consecutive: int, reset_after_normal: int = 0) -> list[int | None]:
+    """逐个位置给出当前触发段的起点（0 起的位置），未触发处为 None。flags[i] 为第 i 个快照是否异常。
 
-    只看第一段：触发后保持（latched），之后的正常或新的异常段都不改变起点。
+    - 触发：未触发时出现连续 n_consecutive 个 True，起点为这一段的第一个位置；
+    - 复位：触发后出现连续 reset_after_normal 个 False 时复位（为 0 时从不复位）。复位后要再出现连续 n_consecutive 个
+      True 才重新触发，起点为新一段的第一个位置。触发期间少于 reset_after_normal 个的连续 False 不改变起点。
+
+    例如 n_consecutive = 3、reset_after_normal = 2 时，[T, T, T, F, T, F, F, T, T, T] →
+    [None, None, 0, 0, 0, 0, None, None, None, 7]。
     """
     if n_consecutive < 1:
         raise ValueError(f"连续异常个数应为正整数，实际为 {n_consecutive}")
-    hits = np.flatnonzero(consecutive_counts(flags) >= n_consecutive)
-    return None if len(hits) == 0 else int(hits[0]) - n_consecutive + 1
+    if reset_after_normal < 0:
+        raise ValueError(f"复位所需的连续正常个数应为非负整数，实际为 {reset_after_normal}")
+    starts: list[int | None] = []
+    start, anomalous_run, normal_run = None, 0, 0
+    for i, flag in enumerate(flags):
+        anomalous_run = anomalous_run + 1 if flag else 0
+        if start is None:
+            if anomalous_run >= n_consecutive:
+                start, normal_run = i - n_consecutive + 1, 0
+        else:
+            normal_run = 0 if flag else normal_run + 1
+            if reset_after_normal and normal_run >= reset_after_normal:
+                start = None
+        starts.append(start)
+    return starts
