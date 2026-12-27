@@ -14,8 +14,8 @@ import json
 from idam.agents.diagnosis_payload import diagnosis_payload, rules_payload
 from idam.agents.diagnosis_tools import TOOL_DIAGNOSE, DiagnosisToolkit, ReplayContext
 from idam.agents.grounding import Facts, Finding, check_text, location_mentions
+from idam.agents.turns import ToolCallRecord, run_turn
 from idam.bearing.diagnosis import FIELD_LABELS_ZH, DiagnosisReport, DiagnosisSettings
-from idam.llm import message_text
 
 RECURSION_LIMIT = 16  # 每轮最多约 7 次大模型调用（模型节点与工具节点各算一步）
 SUGGESTED_QUESTIONS = ("现在设备状态怎么样？", "这个轴承还能用多久？", "为什么判断是外圈故障？")  # 诊断页的示例问题，验收脚本也用
@@ -50,14 +50,6 @@ def system_prompt(context: ReplayContext, n_consecutive: int = 3) -> str:
         bearing_id=context.bearing_id, snapshot_index=context.snapshot_index,
         n_consecutive=n_consecutive, field_labels=labels,
     )
-
-
-@dataclass
-class ToolCallRecord:
-    name: str
-    args: dict
-    output: str  # 工具返回的 JSON 字符串
-    call_id: str | None = None
 
 
 @dataclass
@@ -135,23 +127,9 @@ class DiagnosisAgent:
 
     def ask(self, question: str) -> AgentTurn:
         """提一个问题，返回这一轮的工具调用、回答与检查结果。大模型调用失败时抛出原异常，对话历史不变。"""
-        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-
         bearing_id, snapshot_index = self.context.bearing_id, self.context.snapshot_index
-        start = len(self.messages)
-        result = self.graph.invoke(
-            {"messages": [*self.messages, HumanMessage(question)]}, config={"recursion_limit": RECURSION_LIMIT},
-        )
-        messages = result["messages"]
-        new = messages[start + 1:]
-        outputs = {m.tool_call_id: message_text(m.content) for m in new if isinstance(m, ToolMessage)}
-        calls = [
-            ToolCallRecord(c["name"], dict(c.get("args") or {}), outputs.get(c.get("id"), ""), c.get("id"))
-            for m in new if isinstance(m, AIMessage) for c in (m.tool_calls or [])
-        ]
-        answers = [m for m in new if isinstance(m, AIMessage) and not m.tool_calls]
-        answer = message_text(answers[-1].content) if answers else ""
-        self.messages = list(messages)
+        messages, calls, answer = run_turn(self.graph, self.messages, question, RECURSION_LIMIT)
+        self.messages = messages
         turn = AgentTurn(question, bearing_id, snapshot_index, answer, calls)
         turn.findings = answer_findings(turn, self._current_report(bearing_id, snapshot_index), self.toolkit.service.settings)
         return turn

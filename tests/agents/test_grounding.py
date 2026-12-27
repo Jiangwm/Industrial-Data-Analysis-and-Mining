@@ -5,6 +5,7 @@ import json
 import pytest
 
 from idam.agents.grounding import (
+    DEFAULT_RULES,
     KIND_CN_NUMBER,
     KIND_DURATION,
     KIND_LOCATION,
@@ -151,3 +152,17 @@ def test_mentions_value_and_integer():
     assert mentions_value("置信度 0.9972", 0.9972, 1, percent=True)
     assert mentions_integer("第 64 个快照", 64)
     assert not mentions_integer("第 164 个快照，6.4 倍，64%", 64)
+
+
+def test_number_rules_can_be_extended_without_changing_the_default():
+    """质检智能体用 NumberRules.extend 增加不算数字的名称与比例键名、关掉时长检查；诊断智能体的默认规则不变。"""
+    import re
+
+    rules = DEFAULT_RULES.extend(ignored=(re.compile(r"YOLO\d+"),), fraction_key_parts=("share",), check_durations=False)
+    source = [{"main_defect_share": 0.6}, "2"]
+    assert ungrounded_numbers("YOLO11 检出的划痕占 60%", source, rules) == []
+    assert ungrounded_numbers("YOLO11 检出的划痕占 60%", source) == ["11", "60%"]
+    assert kinds(number_findings("约 2 小时", source, rules)) == set()
+    assert kinds(number_findings("约 2 小时", source)) == {KIND_DURATION}
+    assert kinds(number_findings("约两小时", source, rules)) == {KIND_CN_NUMBER}   # 汉字数量仍然拒绝
+    assert DEFAULT_RULES.check_durations and "share" not in DEFAULT_RULES.fraction_key_parts

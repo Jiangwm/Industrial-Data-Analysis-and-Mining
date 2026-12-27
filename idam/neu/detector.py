@@ -3,7 +3,7 @@
 - Detector：检测器接口（Protocol），detect(image) → list[DetectedBox]，按置信度从高到低排列，没有检出时为空列表。
   质检服务（idam.neu.quality）只依赖这个接口。
 - YoloDetector：正式实现，加载 python -m idam.neu.train_detector 生成的 YOLO 权重。
-测试用的桩检测器（ScriptedDetector）在 tests/neu/conftest.py 中。
+测试用的桩检测器（ScriptedDetector）在 tests/conftest.py 中。
 
 框的缺陷类别为 idam.neu.metadata.DEFECT_CLASSES 中的 name（如 "rolled-in_scale"），坐标为原图像素坐标。
 

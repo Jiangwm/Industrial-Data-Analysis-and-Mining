@@ -9,9 +9,10 @@
 缺陷预警的状态不保存在内存中：每件都从数据库中该机台的检测记录往回数连续段，所以服务重启、从已有数据库续跑
 时规则照常生效。
 
-依赖通过构造参数注入：检测器（Detector 接口；测试中为 tests/neu/conftest.py 的 ScriptedDetector）、数据库位置
+依赖通过构造参数注入：检测器（Detector 接口；测试中为 tests/conftest.py 的 ScriptedDetector）、数据库位置
 （文件路径或 ":memory:"）、产线模拟器（ProductionLine，含时钟：每件的时间戳由它给出）、设置（QualitySettings）与
-工艺原因查询 cause_lookup(缺陷类别) -> str | None（工单 #15 接入工艺文件的 RAG 检索；不给出时关联工艺原因摘要为空）。
+工艺原因查询 cause_lookup(缺陷类别) -> str | None（工单 #15：idam.neu.rag.ProcessDocIndex.cause_lookup，按元数据取该缺陷类别
+工艺文件的“可能的工艺原因”与“处置措施”两节的关键词；不给出时关联工艺原因摘要为空）。
 查询只通过 service.queries（QualityQueries，独立的只读连接）。
 """
 

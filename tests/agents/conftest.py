@@ -1,4 +1,5 @@
-"""诊断智能体测试用的假诊断服务与清空的大模型配置环境。不读取数据集、不加载模型、不调用大模型。"""
+"""智能体测试用的假诊断服务、质检服务（桩检测器 + 手工产线 + 内存或临时文件 SQLite）与清空的大模型配置环境。
+不读取数据集、不加载模型、不调用大模型。"""
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,7 @@ from idam.bearing.diagnosis import (
 )
 from idam.bearing.metadata import get_bearing
 from idam.llm import ENV_API_KEY, ENV_BASE_URL, ENV_DOTENV, ENV_FALLBACK_API_KEY, ENV_MODEL, ENV_TEMPERATURE, ENV_TIMEOUT
+from idam.neu.quality import ProductionLine, QualityService, QualitySettings
 
 KEY_FEATURES = ("h_rms", "v_rms", "h_kurtosis")
 THRESHOLD = 0.6018
@@ -131,3 +133,40 @@ def clean_llm_env(monkeypatch, tmp_path):
     dotenv = tmp_path / ".env"
     monkeypatch.setenv(ENV_DOTENV, str(dotenv))
     return dotenv
+
+
+# ---------- 质检服务 ----------
+
+# 2 个机台 × 10 轮 = 20 件，每轮两个机台同时生产（第 r 轮的时间为 08:00 + r 分钟）。每项为该件的检出：缺陷类别名
+# （一个置信度 0.9 的框）、None（未检出缺陷）或 (缺陷类别, 置信度) 的列表。
+# 1 号机台第 6~8 件为夹杂（一条缺陷预警），2 号机台第 6~10 件为划痕（一条缺陷预警，连续 5 件）。
+QUALITY_PLAN = {
+    1: ["inclusion", None, "patches", [("inclusion", 0.7), ("patches", 0.6)], "crazing", "inclusion", "inclusion",
+        "inclusion", "pitted_surface", None],
+    2: ["patches", "patches", "inclusion", None, "rolled-in_scale", "scratches", "scratches", "scratches", "scratches",
+        "scratches"],
+}
+
+
+@pytest.fixture
+def make_quality_service(piece, box, scripted_detector):
+    """质检服务的工厂：make(db=":memory:", cause_lookup=None, batch_size=4)，产线按 QUALITY_PLAN 排产，
+    检测器为 tests/conftest.py 的桩检测器。测试结束时关闭服务。"""
+    services = []
+
+    def make(db=":memory:", cause_lookup=None, batch_size: int = 4) -> QualityService:
+        pieces, boxes = [], {}
+        for r in range(10):
+            for machine_id in (1, 2):
+                p = piece(len(pieces) + 1, machine_id, r + 1, minutes=r)
+                spec = QUALITY_PLAN[machine_id][r]
+                boxes[p.image_id] = [] if spec is None else [box(spec)] if isinstance(spec, str) else [box(*b) for b in spec]
+                pieces.append(p)
+        service = QualityService(scripted_detector(boxes), db, ProductionLine(pieces),
+                                 QualitySettings(batch_size=batch_size), cause_lookup=cause_lookup)
+        services.append(service)
+        return service
+
+    yield make
+    for s in services:
+        s.close()

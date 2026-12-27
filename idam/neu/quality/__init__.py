@@ -10,7 +10,7 @@
     service.queries.list_records(machine_id=None, defect_class=None, start=None, end=None, limit=20)
     service.queries.machine_summary()               # 看板
 service.queries 用独立的只读连接，只有固定的 SELECT 查询，返回可直接写成 JSON 的 dict；machine_id 须为已有检测记录的
-机台，参数不合法时报 ValueError。测试中用 tests/neu/conftest.py 的桩检测器与 ":memory:" 数据库。
+机台，参数不合法时报 ValueError。测试中用 tests/conftest.py 的桩检测器与 ":memory:" 数据库。
 命令行见 idam.neu.quality.cli（python -m idam.neu.quality run / summary）。
 """
 

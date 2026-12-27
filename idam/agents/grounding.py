@@ -1,4 +1,5 @@
-"""核对大模型写的文字与诊断服务的输出是否一致：诊断报告的文字字段、诊断页的对话回答与验收脚本共用。
+"""核对大模型写的文字是否有来源：诊断报告的文字字段、诊断页与质检页的对话回答和两个验收脚本共用。下面的规则说明以诊断智能体
+为例（与诊断服务的输出对照）；质检智能体的规则见 NumberRules 与 idam.agents.quality_agent。
 
 数字（number_findings）：
 - 文字中的每个数字都要有来源：来源（工具输出的 JSON、诊断服务的输出等）中存在某个数值 v，使数字等于 |v| 按文字中的
@@ -23,6 +24,9 @@
 
 这些是关键词规则，不理解句子：时间状语（“此前设备运行正常”）、跨分句的否定、同义改写（“问题出在外侧滚道”）、
 没有“剩余寿命”字样的寿命数字都可能误判或漏判。
+
+数字核对的规则（不算数字的名称、哪些键名是比例、是否检查时长与汉字数量）集中在 NumberRules 中，默认的 DEFAULT_RULES
+为上面诊断智能体的规则；质检智能体（idam.agents.quality_agent）用自己的 NumberRules，另加质检的说法检查。
 """
 
 from collections.abc import Iterable, Mapping
@@ -46,6 +50,29 @@ _IGNORED = (
 # 键名中含这些片段的字段是 0~1 的比例，可以写成百分数；它们的子项（如各失效部位的概率）也是
 FRACTION_KEY_PARTS = ("confidence", "probabilit", "progress", "rul_norm", "rel_tolerance", "coverage", "accuracy", "quantile")
 
+
+@dataclass(frozen=True)
+class NumberRules:
+    """数字核对的规则。
+
+    ignored：提取数字前先去掉的带数字的名称（正则）；fraction_key_parts：键名含这些片段的字段是比例，可写成百分数；
+    check_durations、check_chinese_numbers：是否拒绝分钟以外的时长、用汉字写的数量。
+    """
+
+    ignored: tuple[re.Pattern, ...] = _IGNORED
+    fraction_key_parts: tuple[str, ...] = FRACTION_KEY_PARTS
+    check_durations: bool = True
+    check_chinese_numbers: bool = True
+
+    def extend(self, ignored: Iterable[re.Pattern] = (), fraction_key_parts: Iterable[str] = (),
+               **flags) -> "NumberRules":
+        """在本规则上增加不算数字的名称与比例键名，或改变检查项（check_durations、check_chinese_numbers）。"""
+        values = {"check_durations": self.check_durations, "check_chinese_numbers": self.check_chinese_numbers} | flags
+        return NumberRules((*self.ignored, *ignored), (*self.fraction_key_parts, *fraction_key_parts), **values)
+
+
+DEFAULT_RULES = NumberRules()   # 诊断智能体（诊断报告与对话回答）的规则
+
 _CN_DIGITS = "零〇一二两三四五六七八九十百千万"
 _TIME_UNITS = r"(?:小时|钟头|天|日|周|星期|月|年|秒|[Hh]ours?|hrs?|h|[Dd]ays?|[Ww]eeks?)(?![A-Za-z])"
 DURATION_RE = re.compile(
@@ -57,9 +84,9 @@ CN_QUANTITY_RE = re.compile(
 )
 
 
-def strip_named_numbers(text: str) -> str:
-    """去掉轴承编号、工况名、特征列名与行首列表序号。"""
-    for pattern in _IGNORED:
+def strip_named_numbers(text: str, rules: NumberRules = DEFAULT_RULES) -> str:
+    """去掉不算数字的名称（默认为轴承编号、工况名、特征列名与行首列表序号）。"""
+    for pattern in rules.ignored:
         text = pattern.sub(" ", text)
     return text
 
@@ -83,14 +110,14 @@ class NumberToken:
         return self.text + ("%" if self.percent else "")
 
 
-def number_tokens(text: str) -> list[NumberToken]:
+def number_tokens(text: str, rules: NumberRules = DEFAULT_RULES) -> list[NumberToken]:
     """文字中的数字，按出现顺序。"""
-    return [NumberToken(m.group(1), bool(m.group(2))) for m in NUMBER_RE.finditer(strip_named_numbers(text))]
+    return [NumberToken(m.group(1), bool(m.group(2))) for m in NUMBER_RE.finditer(strip_named_numbers(text, rules))]
 
 
-def extract_numbers(text: str) -> list[str]:
+def extract_numbers(text: str, rules: NumberRules = DEFAULT_RULES) -> list[str]:
     """文字中的数字（字符串，保留原有小数位数，百分数带 %），按出现顺序。"""
-    return [str(t) for t in number_tokens(text)]
+    return [str(t) for t in number_tokens(text, rules)]
 
 
 def rounds_to(written: float, decimals: int, value: float) -> bool:
@@ -106,14 +133,14 @@ class SourceNumbers:
     fractions: list[float]
 
 
-def _is_fraction_key(key) -> bool:
-    return isinstance(key, str) and any(part in key for part in FRACTION_KEY_PARTS)
+def _is_fraction_key(key, parts: tuple[str, ...] = FRACTION_KEY_PARTS) -> bool:
+    return isinstance(key, str) and any(part in key for part in parts)
 
 
-def collect_numbers(obj) -> SourceNumbers:
+def collect_numbers(obj, rules: NumberRules = DEFAULT_RULES) -> SourceNumbers:
     """JSON 风格对象中的全部数值：数字叶子（不含布尔值），以及字符串中的数字（如说明文字里的规则数值）。
 
-    字符串若本身是 JSON（工具输出）先解析再收集。键名表示比例的字段（FRACTION_KEY_PARTS）及其子项、
+    字符串若本身是 JSON（工具输出）先解析再收集。键名表示比例的字段（rules.fraction_key_parts）及其子项、
     以及字符串中带 % 的数字另记为比例。
     """
     out = SourceNumbers([], [])
@@ -134,14 +161,14 @@ def collect_numbers(obj) -> SourceNumbers:
                     return
                 except ValueError:
                     pass
-            for token in number_tokens(value):
+            for token in number_tokens(value, rules):
                 if token.percent:
                     out.fractions.append(token.value / 100)
                 else:
                     out.values.append(token.value)
         elif isinstance(value, Mapping):
             for k, v in value.items():
-                walk(v, fraction or _is_fraction_key(k))
+                walk(v, fraction or _is_fraction_key(k, rules.fraction_key_parts))
         elif isinstance(value, Iterable):
             for v in value:
                 walk(v, fraction)
@@ -162,11 +189,11 @@ def is_grounded(token: NumberToken, sources: SourceNumbers) -> bool:
     return any(matches_value(token, v) for v in (sources.fractions if token.percent else sources.values))
 
 
-def ungrounded_numbers(text: str, sources: Iterable) -> list[str]:
+def ungrounded_numbers(text: str, sources: Iterable, rules: NumberRules = DEFAULT_RULES) -> list[str]:
     """text 中没有来源的数字（去重，按出现顺序，百分数带 %）。sources 为若干 JSON 风格对象或字符串。"""
-    numbers = collect_numbers(list(sources))
+    numbers = collect_numbers(list(sources), rules)
     out: list[str] = []
-    for token in number_tokens(text):
+    for token in number_tokens(text, rules):
         if str(token) not in out and not is_grounded(token, numbers):
             out.append(str(token))
     return out
@@ -211,17 +238,20 @@ class Finding:
         return f"{self.label}：{'、'.join(self.items)}" if self.items else self.label
 
 
-def number_findings(text: str, sources: Iterable) -> list[Finding]:
-    """没有来源的数字、分钟以外的时长、用汉字写的数量。"""
+def number_findings(text: str, sources: Iterable, rules: NumberRules = DEFAULT_RULES) -> list[Finding]:
+    """没有来源的数字，以及（按 rules）分钟以外的时长、用汉字写的数量。"""
     findings = []
-    bad = ungrounded_numbers(text, sources)
+    bad = ungrounded_numbers(text, sources, rules)
     if bad:
         findings.append(Finding(KIND_NUMBER, "没有来源的数字", tuple(bad)))
-    stripped = strip_named_numbers(text)
-    for kind, label, pattern in (
-        (KIND_DURATION, "分钟以外的时长", DURATION_RE),
-        (KIND_CN_NUMBER, "用汉字写的数量", CN_QUANTITY_RE),
-    ):
+    stripped = strip_named_numbers(text, rules)
+    checks = (
+        (rules.check_durations, KIND_DURATION, "分钟以外的时长", DURATION_RE),
+        (rules.check_chinese_numbers, KIND_CN_NUMBER, "用汉字写的数量", CN_QUANTITY_RE),
+    )
+    for enabled, kind, label, pattern in checks:
+        if not enabled:
+            continue
         items = tuple(dict.fromkeys(m.group(0).strip() for m in pattern.finditer(stripped)))
         if items:
             findings.append(Finding(kind, label, items))
@@ -311,6 +341,11 @@ def rul_claims(text: str) -> list[str]:
 
 def _claims(pattern: re.Pattern, text: str) -> list[str]:
     return list(dict.fromkeys(m.group(0).strip() for m in pattern.finditer(text) if not _hedged(text, m.start())))
+
+
+def affirmed_claims(pattern: re.Pattern, text: str) -> list[str]:
+    """text 中与 pattern 匹配、前面没有否定或条件词（规则同风险等级与状态的说法）的片段，去重，按出现顺序。"""
+    return _claims(pattern, _plain(text))
 
 
 def category_findings(text: str, facts: Iterable[Facts], allowed_locations: Iterable[str] = ()) -> list[Finding]:

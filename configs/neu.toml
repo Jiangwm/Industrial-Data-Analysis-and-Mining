@@ -124,3 +124,20 @@ machine_id = 3
 defect_class = "scratches"
 start_fraction = 0.5
 share = 0.6
+
+# 工艺文件 RAG（工单 #15，python -m idam.neu.rag build / query / eval）：docs_dir 下每个缺陷类别一份工艺文件，
+# 按二级标题分块，用本地中文 embedding 模型编码后写入 Chroma（persist_dir 不纳入 git）。模型第一次 build 时下载到
+# Hugging Face 的默认缓存目录（用户目录下）；embedding_model 也可以填本地模型目录。
+[rag]
+docs_dir = "docs/process"
+persist_dir = "results/neu/rag/chroma"
+collection = "process_docs"
+embedding_model = "BAAI/bge-small-zh-v1.5"
+# bge-zh-v1.5 的查询指令“为这个句子生成表示以用于检索相关文章：”（官方建议短问题检索段落时只加在问题前）。
+# 不加：python -m idam.neu.rag eval 的 12 个问题上，加与不加时 top-1 文件都是 11/12 正确；不加时限定类别后期望的节排第 1 为 3/12（加时 2/12），
+# 前 3 为 10/12（加时 9/12），“划痕一般是什么原因造成的？”的 top-1 为划痕的“可能的工艺原因”一节（加时为“缺陷描述与外观”）。
+# 差别只在一两个问题上，改回指令只需填入上面的句子
+query_instruction = ""
+device = "cpu"          # 30 块、短问句，CPU 足够快；GPU 留给 YOLO
+top_k = 3               # 检索默认返回的块数
+cause_max_chars = 160   # 缺陷预警的关联工艺原因摘要最多的字符数（不含来源）

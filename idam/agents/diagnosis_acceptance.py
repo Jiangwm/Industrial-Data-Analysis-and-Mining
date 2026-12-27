@@ -47,6 +47,7 @@ from idam.agents.grounding import (
     rul_claims,
     ungrounded_numbers,
 )
+from idam.agents.transcripts import Check, check_mark as _mark, quote_lines as _quote, tool_call_lines
 from idam.bearing.diagnosis import RISK_LEVEL_ZH, DiagnosisService
 from idam.bearing.diagnosis.service import DEFAULT_CONFIG
 from idam.bearing.metadata import FAILURE_LOCATION_ZH, get_bearing
@@ -62,14 +63,6 @@ NUMBER_KINDS = (KIND_NUMBER, KIND_DURATION, KIND_CN_NUMBER)
 Q_STATUS, Q_RUL, Q_WHY = SUGGESTED_QUESTIONS
 Q_ONSET = "异常是从第几个快照开始的？是在第几个快照触发预测的？"
 Q_NO_DATA = "这台设备现在的润滑油温度是多少？"
-
-
-@dataclass
-class Check:
-    description: str
-    passed: bool
-    detail: str = ""
-    required: bool = True  # 不必需的检查只作记录（如大模型撰写的文字是否被采用）
 
 
 @dataclass
@@ -294,23 +287,6 @@ class AcceptanceRun:
 # ---------- 输出 ----------
 
 
-def _pretty(output: str) -> str:
-    try:
-        return json.dumps(json.loads(output), ensure_ascii=False, indent=2)
-    except ValueError:
-        return output
-
-
-def _quote(text: str) -> list[str]:
-    return [f"> {line}" if line.strip() else ">" for line in text.strip().splitlines()] or ["> （空）"]
-
-
-def _mark(check: Check) -> str:
-    if check.passed:
-        return "✅"
-    return "❌" if check.required else "⚠️"
-
-
 def render_transcript(run: AcceptanceRun, meta: dict) -> str:
     steps = run.steps
     passed = sum(s.passed for s in steps)
@@ -336,22 +312,7 @@ def render_transcript(run: AcceptanceRun, meta: dict) -> str:
         if s.error:
             lines += ["", f"**出错**：{s.error}"]
         if s.turn:
-            lines += ["", "**工具调用**", ""]
-            if not s.turn.tool_calls:
-                lines.append("（无）")
-            for i, call in enumerate(s.turn.tool_calls, 1):
-                lines += [
-                    f"{i}. `{call.name}({json.dumps(call.args, ensure_ascii=False)})`",
-                    "",
-                    "<details><summary>工具输出</summary>",
-                    "",
-                    "```json",
-                    _pretty(call.output),
-                    "```",
-                    "",
-                    "</details>",
-                    "",
-                ]
+            lines += ["", *tool_call_lines(s.turn.tool_calls)]
             lines += ["**回答**", "", *_quote(s.turn.answer)]
         if s.report_markdown:
             lines += ["", "<details><summary>大模型原始输出</summary>", "", "````text", s.llm_output or "", "````", "", "</details>",

@@ -6,7 +6,9 @@
     conda run -n agents python -m idam.neu.quality summary        # 只读打开数据库，打印并重新写出汇总
 
 设置在 configs/neu.toml 的 [quality]（产线、注入、缺陷预警的连续件数、每批件数、数据库路径），检测器的阈值取 [detector]，
-权重为 <results_dir>/det/<[detector] name>/weights/best.pt。run 结束后与 summary 一样写出汇总，与数据库放在同一目录
+权重为 <results_dir>/det/<[detector] name>/weights/best.pt。配置有 [rag] 且已建立工艺文件索引（python -m idam.neu.rag build）时，
+run 发出的每条缺陷预警附带关联工艺原因摘要（ProcessDocIndex.cause_lookup）；没有索引时摘要为空并打印提示。
+run 结束后与 summary 一样写出汇总，与数据库放在同一目录
 （默认 results/neu/quality/）：
     quality.db                  SQLite 数据库（检测记录、缺陷预警）
     pieces.csv                  每件一行：机台、件序号、时间、图片编号、图片所属缺陷类别（true_class）、前/后半段、
@@ -272,6 +274,20 @@ def yolo_detector(config: dict, device: str) -> Detector:
     return YoloDetector.from_config(weights, config["detector"], device=ultralytics_device(resolve_device(device)))
 
 
+def process_cause_lookup(config: dict):
+    """配置有 [rag] 且工艺文件索引已建立时，返回缺陷预警的 cause_lookup（工艺文件索引的 cause_lookup），否则 None。
+    第二个返回值为给用户的说明（索引不存在时提示先 build）。"""
+    if "rag" not in config:
+        return None, None
+    from idam.neu.rag import ProcessDocIndex
+
+    index = ProcessDocIndex.from_config(config)
+    if not index.exists:
+        return None, ("未找到工艺文件索引，本次发出的缺陷预警不附带关联工艺原因摘要；"
+                      "请先运行 python -m idam.neu.rag build")
+    return index.cause_lookup, "缺陷预警的关联工艺原因摘要取自工艺文件索引"
+
+
 def _positive_int(text: str) -> int:
     value = int(text)
     if value < 1:
@@ -297,8 +313,11 @@ def main(argv: list[str] | None = None, detector: Detector | None = None) -> dic
     db = project_path(args.db or QualitySettings.from_config(config.get("quality", {})).db_path)
     try:
         if args.command == "run":
+            cause_lookup, note = process_cause_lookup(config)
+            if note:
+                print(note)
             with QualityService.from_config(config, detector or yolo_detector(config, args.device), db=db,
-                                            reset=args.reset) as service:
+                                            reset=args.reset, cause_lookup=cause_lookup) as service:
                 line = service.line
                 start = line.position
                 print(f"{line.total} 件，{line.n_machines} 个机台；"

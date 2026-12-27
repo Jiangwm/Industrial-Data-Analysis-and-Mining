@@ -15,18 +15,19 @@ Industrial-Data-Analysis-and-Mining/
 ├── pyproject.toml             # 项目包 idam 与 pytest 配置
 ├── idam/                      # 项目源码包（可复用逻辑）
 │   ├── llm.py                 # 两个智能体共用的大模型配置（读 .env / 环境变量）
-│   ├── agents/                # 诊断智能体：工具、诊断报告生成与渲染、验收脚本
+│   ├── agents/                # 诊断智能体与质检智能体：工具、对话核对、诊断报告生成与渲染、界面图表、验收脚本
 │   ├── bearing/               # XJTU-SY：元数据、快照特征表、划分方案、包络谱、导出命令
-│   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练与对照实验命令、探索绘图、YOLO 转换与检测器、质检服务（quality/）
+│   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练与对照实验命令、探索绘图、YOLO 转换与检测器、质检服务（quality/）、工艺文件 RAG（rag/）
 ├── configs/                   # 配置文件（bearing.toml、neu.toml：数据目录、划分方案、训练超参数）
-├── app/                       # Streamlit 多页应用：Home.py 首页，pages/1_诊断.py 诊断页
+├── app/                       # Streamlit 多页应用：Home.py 首页，pages/1_诊断.py 诊断页，pages/2_质检.py 质检页
 ├── .env.example               # 大模型配置模板（复制为 .env 后填写 key；.env 不纳入 Git）
 ├── notebooks/                 # 探索分析 notebook（只调用 idam 中的函数）
 ├── tests/                     # pytest 测试，测试数据在临时目录中生成
 ├── results/                   # 特征表、模型、指标与图表输出（已在 .gitignore 中忽略）
 ├── docs/                      # 数据集元数据说明与建模实操指南（纳入 Git 管理）
 │   ├── XJTU-SY/               # XJTU-SY 滚动轴承数据集文档（4 篇）
-│   └── NEU/                   # NEU-CLS & NEU-DET 表面缺陷数据集文档（3 篇）
+│   ├── NEU/                   # NEU-CLS & NEU-DET 表面缺陷数据集文档（3 篇）
+│   └── process/               # 工艺文件：每个缺陷类别一份（6 篇），实训自编的教学材料，不是权威工艺标准
 └── datasets/                  # 本地实验数据目录（已在 .gitignore 中忽略）
     ├── XJTU-SY/               # 择取工况 1（35Hz12kN）全寿命振动数据，约 774.7 MB
     └── NEU-DET/               # 包含 NEU-CLS 与 NEU-DET 两套视觉数据，约 102.0 MB
@@ -96,9 +97,16 @@ conda run -n agents python -m idam.neu.train_detector --epochs 3 --name try   # 
 conda run -n agents python -m idam.neu.train_detector --eval-only             # 不训练、不重新转换：用已有 best.pt 在已有的 results/neu/yolo/ 上重新评估与测速
 
 # 质检服务（设置见 configs/neu.toml 的 [quality]，需先训练 YOLO11n）：把测试集 270 张图排给 4 个机台（3 号机台后半段集中出现划痕），
-# 用 YOLO 逐批检测，写入 SQLite 的检测记录与缺陷预警（results/neu/quality/quality.db），并写出各机台统计、缺陷预警列表与看板图
+# 用 YOLO 逐批检测，写入 SQLite 的检测记录与缺陷预警（results/neu/quality/quality.db），并写出各机台统计、缺陷预警列表与看板图。
+# 已建立工艺文件索引（下面的 rag build）时，每条缺陷预警附带关联工艺原因摘要；没有索引时摘要为空，并给出提示
 conda run -n agents python -m idam.neu.quality run --reset   # 清空数据库后从头跑（GPU；没有 GPU 时加 --device cpu）；不加 --reset 时从已处理的件之后续跑
 conda run -n agents python -m idam.neu.quality summary       # 只读打开数据库，打印各机台统计与缺陷预警，重新写出汇总文件
+
+# 工艺文件 RAG（设置见 configs/neu.toml 的 [rag]）：docs/process/ 的 6 份工艺文件按节分块，用本地 bge-small-zh-v1.5 编码后写入 Chroma（results/neu/rag/chroma/）
+# 第一次 build 时从 Hugging Face 下载模型到用户目录下的默认缓存（较慢时设置 HF_ENDPOINT=https://hf-mirror.com）；重复 build 结果相同
+conda run -n agents python -m idam.neu.rag build
+conda run -n agents python -m idam.neu.rag query "划痕一般是什么原因造成的？"                 # 检索前 3 块（-k、--defect-class、--section 可选）
+conda run -n agents python -m idam.neu.rag eval                                             # 在 12 个问题上比较加与不加 bge 查询指令，写入 results/neu/rag/retrieval_eval.json
 ```
 
 - 轴承数据探索与特征筛选见 `notebooks/bearing_eda.ipynb`（先运行 `fit_preprocessor`），NEU 数据探索见 `notebooks/neu_eda.ipynb`，图片同时保存到 `docs/report/figures/`。
@@ -131,11 +139,16 @@ python -m streamlit run app/Home.py
 
 # 诊断智能体验收：按 docs/acceptance/diagnosis_agent.md 用真实大模型提问（约 11 次调用），对话记录写入 results/agents/diagnosis_acceptance.md
 python -m idam.agents.diagnosis_acceptance
+
+# 质检智能体验收：按 docs/acceptance/quality_agent.md，用真实大模型、YOLO11n 与 bge-small-zh-v1.5 和自己的临时数据库运行（约 12~20 次调用），
+# 对话记录写入 results/agents/quality_acceptance.md（副本 docs/report/transcripts/quality_acceptance.md）
+python -m idam.agents.quality_acceptance
 ```
 
-- 首页 `app/Home.py` 显示大模型配置状态。诊断页 `app/pages/1_诊断.py`：选择测试轴承，按步、拖动或自动播放回放快照，查看异常分数曲线与最新诊断报告，并向诊断智能体提问。质检页由工单 #15 补充（`app/pages/` 下按文件名前缀的数字排序）。
+- 首页 `app/Home.py` 显示大模型配置状态。诊断页 `app/pages/1_诊断.py`：选择测试轴承，按步、拖动或自动播放回放快照，查看异常分数曲线与最新诊断报告，并向诊断智能体提问。质检页 `app/pages/2_质检.py`：逐批处理模拟产线（“处理下一批”“处理剩余全部”，YOLO 有 GPU 时用 GPU），查看各机台的缺陷看板、机台趋势与最新缺陷预警（附带工艺文件中的可能工艺原因），并向质检智能体提问（`app/pages/` 下按文件名前缀的数字排序）。
 - 诊断报告的数字与类别字段由代码从诊断服务填入；对话回答由代码核对数字与结论，发现没有来源的数字或与诊断服务矛盾的说法时在回答下方提示。换轴承、重置或回放退回到提问时的快照之前，对话清空。
 - 诊断页需要诊断服务的模型（上面“诊断服务”的 `fit` 及其前置训练）。没有 key 时回放、曲线和诊断报告的数据部分照常可用，报告文字由模板生成，对话区禁用并给出提示。
+- 质检页需要 YOLO11n 权重、共用划分表与工艺文件索引（`python -m idam.neu.rag build`），使用自己的数据库 `results/neu/quality/app.db`（与命令行的 `quality.db` 分开，可在页面上清空）。质检智能体只能读取检测记录，唯一写入数据的工具是“处理下一批图片”；回答经代码核对（数字的来源、是否声称修改了数据、引用的工艺文件是否来自本轮检索）。没有 key 时处理、看板与缺陷预警照常可用，对话区禁用；没有工艺文件索引或 embedding 模型时页面给出提示，其余功能照常。
 
 ---
 
