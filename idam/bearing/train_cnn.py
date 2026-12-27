@@ -30,7 +30,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
-from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from idam.bearing.cnn import MODEL_NAME, CnnFailureLocationClassifier, cnn_snapshot_table, load_signals
@@ -40,34 +39,19 @@ from idam.bearing.splits import SPLIT_SCHEMES, get_split_scheme
 from idam.bearing.train_classifier import write_results, write_summary
 from idam.config import load_config, project_path
 from idam.plotting import plot_training_curves
-from idam.training import Logger, fit, resolve_device, set_seed
+from idam.training import (
+    Logger, adamw_cosine, check_class_weight, class_weights, cross_entropy, device_name, fit, make_deterministic,
+    resolve_device, set_seed,
+)
 
 DEFAULT_CONFIG = "configs/bearing.toml"
 SUBSETS = ("train", "val", "test")
-CLASS_WEIGHTS = ("balanced", "none")  # [cnn] class_weight 的可选值
+SECTION = "cnn"  # configs/bearing.toml 中的配置节
 
 
 def _snapshot_accuracy(clf: CnnFailureLocationClassifier, signals: list[np.ndarray], rows: pd.DataFrame) -> float:
     pred = clf.predict(signals, rows["bearing_id"])["failure_location"].to_numpy()
     return float((pred == rows["failure_location"].to_numpy()).mean())
-
-
-def check_class_weight(mode: str, section: str = "cnn") -> str:
-    """[section] class_weight 只能取 CLASS_WEIGHTS 中的值，拼错时报 ValueError，避免悄悄关掉类别加权。
-
-    section 为配置节名，只用于报错信息；1D-CNN（[cnn]）与 RNN / LSTM（[rnn]）共用。
-    """
-    if mode not in CLASS_WEIGHTS:
-        raise ValueError(f"[{section}] class_weight 应为 {' 或 '.join(map(repr, CLASS_WEIGHTS))}，实际为 {mode!r}")
-    return mode
-
-
-def class_weights(mode: str, y: np.ndarray, n_classes: int, section: str = "cnn") -> np.ndarray | None:
-    """交叉熵的类别权重。"balanced" 与 scikit-learn 相同：n / (类别数 × 该类样本数)；"none" 不加权，返回 None。"""
-    if check_class_weight(mode, section) == "none":
-        return None
-    counts = np.bincount(y, minlength=n_classes)
-    return len(y) / (n_classes * counts)
 
 
 def train_cnn(
@@ -78,8 +62,7 @@ def train_cnn(
     out_dir.mkdir(parents=True, exist_ok=True)
     log = Logger(out_dir / "train.log")
     set_seed(cfg["seed"])
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
+    make_deterministic()
     amp = bool(cfg["amp"]) and device.type == "cuda"
 
     rows = {s: table[table["subset"] == s] for s in SUBSETS}
@@ -103,10 +86,9 @@ def train_cnn(
         for s, ds in datasets.items()
     }
     y_train = datasets["train"].tensors[1].numpy()
-    weights = class_weights(cfg["class_weight"], y_train, len(classes))
-    criterion = nn.CrossEntropyLoss(weight=None if weights is None else torch.tensor(weights, dtype=torch.float32, device=device))
-    optimizer = torch.optim.AdamW(clf.network.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg["epochs"])
+    weights = class_weights(cfg["class_weight"], y_train, len(classes), SECTION)
+    criterion = cross_entropy(weights, device)
+    optimizer, scheduler = adamw_cosine(clf.network, cfg)
 
     n_seg = {s: len(ds) for s, ds in datasets.items()}
     log(f"[{MODEL_NAME}] 设备 {device}（AMP={amp}），类别 {classes}，"
@@ -145,7 +127,7 @@ def train_cnn(
         "best_val_loss": result.best_val_loss,
         "train_seconds": float(history["seconds"].sum()),
         "device": str(device),
-        "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+        "device_name": device_name(device),
         "params": cfg,
     }
     metrics = write_results(MODEL_NAME, test_rows, pred, extra, bin_width, out_dir)
@@ -171,14 +153,14 @@ def main(argv: list[str] | None = None) -> None:
     device = resolve_device(args.device)
 
     config = load_config(args.config)
-    cfg = dict(config["cnn"])
+    cfg = dict(config[SECTION])
     if args.epochs is not None:
         cfg["epochs"] = args.epochs
     scheme = get_split_scheme(args.split or config["split"])
     data_root = project_path(config["data_root"])
 
     try:
-        check_class_weight(cfg["class_weight"])  # 读取数据前先检查配置
+        check_class_weight(cfg["class_weight"], SECTION)  # 读取数据前先检查配置
         table = cnn_snapshot_table(data_root, scheme, cfg["val_fraction"])
         baselines = compute_health_baselines(data_root, dict.fromkeys(scheme.train_bearings + scheme.test_bearings))
     except (FileNotFoundError, ValueError) as e:

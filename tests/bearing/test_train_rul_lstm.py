@@ -9,7 +9,6 @@ import pytest
 from idam.bearing.dataset import build_snapshot_table
 from idam.bearing.metadata import BEARINGS
 from idam.bearing.sequence import SequenceRulPredictor
-from idam.bearing.train_rul import main as train_rul_main
 from idam.bearing.train_rul import predictor_path
 from idam.bearing.train_rul_lstm import main
 
@@ -28,21 +27,16 @@ pca = true
 pca_variance = 0.95
 
 [rul]
-models = ["random_forest"]
 train_progress = [0.20, 1.0]
 eval_intervals = [[0.55, 0.70], [0.55, 1.0]]
 quantiles = [0.1, 0.9]
-
-[rul.random_forest]
-n_estimators = 10
-random_state = 0
 
 [rul.lstm]
 seq_len = 10
 hidden_size = 8
 num_layers = 1
 dropout = 0.2
-epochs = 3
+epochs = 2
 batch_size = 64
 lr = 1e-3
 weight_decay = 1e-4
@@ -74,16 +68,18 @@ def config(data_root, write_bearing, tmp_path):
 
 
 def test_leave_one_bearing_out_never_trains_or_validates_on_the_bearing_it_predicts(config, data_root, tmp_path):
-    train_rul_main(["--config", str(config)])
     main(["--config", str(config), "--device", "cpu"])
 
     split_dir = tmp_path / "results" / "rul" / "within_bearing_time"
     model_dir = split_dir / "lstm"
     for filename in ("metrics.json", "predictions.csv", "rul_curves.png", "history.csv", "train.log",
-                     "validation_curves.png"):
+                     "validation_curves.png", "history_check.csv"):
         assert (model_dir / filename).exists(), filename
     metrics = json.loads((model_dir / "metrics.json").read_text(encoding="utf-8"))
     assert (metrics["model"], metrics["evaluation"], metrics["n_members"]) == ("lstm", "leave_one_bearing_out", 2)
+    assert metrics["interval_method"] == "seed_ensemble_quantiles"
+    # 每个轴承的第一个训练终点前都有 9 个快照（Bearing1_5 为第 11 个），没有需要补齐的序列
+    assert metrics["n_padded"] == {"train": 0, "test": 0}
     # 与随机森林 / GBR 相同的测试快照：55%~100% 内 280 个，55%~70% 内 93 个
     assert metrics["intervals"]["55%~100%"]["n"] == 280 and metrics["intervals"]["55%~70%"]["n"] == 93
     assert not (model_dir / "model.joblib").exists()
@@ -92,7 +88,7 @@ def test_leave_one_bearing_out_never_trains_or_validates_on_the_bearing_it_predi
         assert held_out not in fold["train_bearings"]
         # 内层验证依次留出其余 4 个训练轴承，测试轴承不参与选 epoch
         assert sorted(fold["validation_bearings"]) == sorted(fold["train_bearings"])
-        assert 1 <= fold["epochs"] <= 3
+        assert 1 <= fold["epochs"] <= 2
         expected = sum(BEARINGS[b].lifetime_min - int(0.2 * BEARINGS[b].lifetime_min) for b in fold["train_bearings"])
         assert fold["n_train"] == expected
         path = predictor_path(model_dir, held_out)
@@ -107,6 +103,7 @@ def test_leave_one_bearing_out_never_trains_or_validates_on_the_bearing_it_predi
 
     predictions = pd.read_csv(model_dir / "predictions.csv")
     assert set(predictions["bearing_id"]) == set(CONDITION_1)
+    assert "n_history" not in predictions.columns  # 与随机森林 / GBR 的格式相同
     assert (predictions["rul_lower_min"] <= predictions["rul_pred_min"]).all()
     assert (predictions["rul_pred_min"] <= predictions["rul_upper_min"]).all()
 
@@ -117,8 +114,11 @@ def test_leave_one_bearing_out_never_trains_or_validates_on_the_bearing_it_predi
     reloaded = reloaded.loc[table["snapshot_index"].isin(expected["snapshot_index"])]
     np.testing.assert_allclose(reloaded["rul_pred_min"].to_numpy(), expected["rul_pred_min"].to_numpy(), rtol=1e-5)
 
-    # 汇总表中 lstm 与随机森林并列
+    # 汇总表与 history_check.csv：每个区间一行；只用最近 10 个快照时与 summary.csv 相同
     summary = pd.read_csv(split_dir / "summary.csv")
-    assert set(summary["model"]) == {"random_forest", "lstm"}
-    assert summary.loc[summary["model"] == "lstm", "interval"].tolist() == ["55%~70%", "55%~100%"]
+    assert summary["model"].tolist() == ["lstm", "lstm"] and summary["interval"].tolist() == ["55%~70%", "55%~100%"]
     assert set(summary["evaluation"]) == {"leave_one_bearing_out"}
+    check = pd.read_csv(model_dir / "history_check.csv")
+    assert check["max_history"].tolist() == [10, 10, 5, 5, 3, 3, 1, 1]
+    assert check["n"].tolist() == [93, 280] * 4
+    np.testing.assert_allclose(check["rmse"].iloc[:2], summary["rmse"])

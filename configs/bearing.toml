@@ -50,7 +50,7 @@ seed = 42
 # 特征为 [preprocessor] 预处理器的输出（与随机森林 / SVM 共用）；准确率曲线分箱沿用 [classifier] accuracy_bin_width
 [rnn]
 models = ["rnn", "lstm"]
-seq_len = 10                # 每个序列 10 个连续快照（10 分钟）；不足时用最早的快照补齐
+seq_len = 10                # 每个序列 10 个连续快照（10 分钟）；不足时用最早的快照补齐（训练中没有补齐的序列，预测输出 n_history）
 val_fraction = 0.2          # 每个训练轴承时间最晚的 20% 终点作验证集，只用于选最优 epoch
 hidden_size = 64
 num_layers = 1
@@ -87,6 +87,7 @@ random_state = 42
 # LSTM 剩余寿命回归（idam.bearing.train_rul_lstm）：训练、测试终点与按轴承留一的各折同上，每折的预处理器也同上；
 # 输入为以终点结尾的 seq_len 个连续快照的特征。每折的 epoch 数由内层按轴承留一选出（依次留出一个训练轴承作验证），
 # 再用全部训练轴承训练 n_members 个随机种子不同的 LSTM：点估计取平均，区间取 [rul] quantiles 分位数
+# （只反映随机种子带来的分歧，远窄于对新轴承的实际误差，不能当作剩余寿命的不确定范围）
 [rul.lstm]
 seq_len = 10
 hidden_size = 32

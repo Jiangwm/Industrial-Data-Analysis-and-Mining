@@ -32,13 +32,12 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
-import numpy as np
 import pandas as pd
 
 from idam.bearing.fit_preprocessor import new_preprocessor
 from idam.bearing.metadata import FAILURE_LOCATION_ZH, get_bearing
 from idam.bearing.preprocessing import FeaturePreprocessor, compute_health_baselines
-from idam.bearing.rul import DEFAULT_QUANTILES, MODELS, RulPredictor, interval_label, rul_metrics
+from idam.bearing.rul import DEFAULT_QUANTILES, MODELS, RulPredictor, interval_label, rmse, rul_metrics
 from idam.bearing.splits import SPLIT_SCHEMES, SplitScheme, build_split_table, get_split_scheme
 from idam.config import load_config, project_path
 from idam.plotting import use_chinese_font
@@ -46,6 +45,7 @@ from idam.plotting import use_chinese_font
 DEFAULT_CONFIG = "configs/bearing.toml"
 ID_COLUMNS = ["bearing_id", "snapshot_index", "life_progress", "rul_min", "rul_norm"]
 SINGLE_MODEL_FILE = "model.joblib"
+EVALUATION_ZH = {"leave_one_bearing_out": "按轴承留一", "single_model": "单模型"}  # metrics.json 的 evaluation
 
 
 def _model_file(held_out: str | None) -> str:
@@ -98,8 +98,8 @@ def predictor_path(model_dir: Path, bearing_id: str) -> Path:
     raise FileNotFoundError(f"{model_dir} 中没有可用于 {bearing_id} 的剩余寿命模型（{_model_file(bearing_id)} 或 {SINGLE_MODEL_FILE}）")
 
 
-def _remove_stale_models(out_dir: Path, keep: set[str]) -> None:
-    """删除上次以另一种训练方式留下的模型，避免 predictor_path 找到它们。"""
+def remove_stale_models(out_dir: Path, keep: set[str]) -> None:
+    """删除上次以另一种训练方式留下的模型，避免 predictor_path 找到它们。随机森林 / GBR 与 LSTM 共用。"""
     for path in [out_dir / SINGLE_MODEL_FILE, *out_dir.glob("model_Bearing*.joblib")]:
         if path.exists() and path.name not in keep:
             path.unlink()
@@ -139,40 +139,32 @@ def plot_rul_curves(predictions: pd.DataFrame, intervals: list[list[float]], qua
     return fig
 
 
-def _rmse(a: np.ndarray, b: np.ndarray) -> float:
-    return float(np.sqrt(np.mean((np.asarray(a) - np.asarray(b)) ** 2)))
+def fold_record(fold: Fold, train: pd.DataFrame, train_pred, preprocessor: FeaturePreprocessor) -> dict:
+    """metrics.json 中一折的训练信息。train 为该折的训练快照（LSTM 为训练序列的终点），train_pred 为模型对它们的
+    归一化剩余寿命预测。随机森林 / GBR 与 LSTM（train_rul_lstm）共用。"""
+    return {
+        "model_file": fold.model_file,
+        "train_bearings": list(fold.train_bearings),
+        "test_bearings": list(fold.test_bearings),
+        "n_train": len(train),
+        "train_rul_norm_range": [float(train["rul_norm"].min()), float(train["rul_norm"].max())],
+        "train_rmse_norm": rmse(train_pred, train["rul_norm"]),
+        "preprocessor_outputs": preprocessor.output_names,
+    }
 
 
-def train_one(
-    name: str, folds: list[tuple[Fold, FeaturePreprocessor]], train: pd.DataFrame, test: pd.DataFrame,
-    rul_cfg: dict, out_dir: Path,
+def write_rul_results(
+    name: str, predictions: pd.DataFrame, fold_info: list[dict], leave_one_out: bool, rul_cfg: dict, params: dict,
+    out_dir: Path, extra: dict | None = None,
 ) -> dict:
-    """按各折训练一个模型并写出全部结果，out_dir 为 <results_dir>/rul/<划分方案>/<模型>。"""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """写出 predictions.csv、metrics.json 与 rul_curves.png 并返回 metrics；随机森林 / GBR 与 LSTM 共用，保证格式一致。
+
+    predictions 为每个测试快照一行（ID_COLUMNS 与 RulPredictor.predict 的列），fold_info 为各折的 fold_record
+    （可另加字段），extra 为写在 folds 与 params 之间的模型专有字段。
+    """
     intervals = rul_cfg["eval_intervals"]
     quantiles = rul_cfg.get("quantiles", DEFAULT_QUANTILES)
-    params = rul_cfg.get(name, {})
-
-    parts, fold_info = [], []
-    for fold, preprocessor in folds:
-        fold_train, fold_test = fold.train_rows(train), fold.test_rows(test)
-        predictor = RulPredictor.create(name, preprocessor, params, quantiles).fit(fold_train)
-        predictor.save(out_dir / fold.model_file)
-        parts.append(pd.concat([fold_test[ID_COLUMNS], predictor.predict(fold_test)], axis=1))
-        fold_info.append({
-            "model_file": fold.model_file,
-            "train_bearings": list(fold.train_bearings),
-            "test_bearings": list(fold.test_bearings),
-            "n_train": len(fold_train),
-            "train_rul_norm_range": [float(fold_train["rul_norm"].min()), float(fold_train["rul_norm"].max())],
-            "train_rmse_norm": _rmse(predictor.predict(fold_train)["rul_norm_pred"], fold_train["rul_norm"]),
-            "preprocessor_outputs": preprocessor.output_names,
-        })
-    _remove_stale_models(out_dir, keep={fold.model_file for fold, _ in folds})
-    predictions = pd.concat(parts)
     predictions.to_csv(out_dir / "predictions.csv", index=False)
-
-    leave_one_out = any(fold.held_out for fold, _ in folds)
     metrics = {
         "model": name,
         "split": out_dir.parent.name,
@@ -183,20 +175,54 @@ def train_one(
         "quantiles": list(quantiles),
         "intervals": rul_metrics(predictions, intervals),
         "folds": fold_info,
+        **(extra or {}),
         "params": params,
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    how = "按轴承留一" if leave_one_out else "单模型"
+    how = EVALUATION_ZH[metrics["evaluation"]]
     fig = plot_rul_curves(predictions, intervals, quantiles, f"{name} 测试轴承剩余寿命预测（{out_dir.parent.name}，{how}）")
     fig.savefig(out_dir / "rul_curves.png", dpi=150)
     plt.close(fig)
+    return metrics
 
-    print(f"[{name}] {how}，{len(folds)} 个模型，每个训练 {min(f['n_train'] for f in fold_info)}~"
-          f"{max(f['n_train'] for f in fold_info)} 个快照；测试 {len(predictions)} 个快照")
-    for label, m in metrics["intervals"].items():
-        print(f"  {label}：n={m['n']}，RMSE {m['rmse']:.1f} min，MAE {m['mae']:.1f} min，"
-              f"PHM Score {m['phm_score']:.3g}，区间覆盖率 {m['interval_coverage']:.2f}")
+
+def interval_lines(metrics: dict) -> list[str]:
+    """各评估区间的指标，每个区间一行，用于打印或写入训练日志。"""
+    return [
+        f"  {label}：n={m['n']}，RMSE {m['rmse']:.1f} min，MAE {m['mae']:.1f} min，"
+        f"PHM Score {m['phm_score']:.3g}，区间覆盖率 {m['interval_coverage']:.2f}"
+        for label, m in metrics["intervals"].items()
+    ]
+
+
+def train_one(
+    name: str, folds: list[tuple[Fold, FeaturePreprocessor]], train: pd.DataFrame, test: pd.DataFrame,
+    rul_cfg: dict, out_dir: Path,
+) -> dict:
+    """按各折训练一个模型并写出全部结果，out_dir 为 <results_dir>/rul/<划分方案>/<模型>。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    quantiles = rul_cfg.get("quantiles", DEFAULT_QUANTILES)
+    params = rul_cfg.get(name, {})
+
+    parts, fold_info = [], []
+    for fold, preprocessor in folds:
+        fold_train, fold_test = fold.train_rows(train), fold.test_rows(test)
+        predictor = RulPredictor.create(name, preprocessor, params, quantiles).fit(fold_train)
+        predictor.save(out_dir / fold.model_file)
+        parts.append(pd.concat([fold_test[ID_COLUMNS], predictor.predict(fold_test)], axis=1))
+        fold_info.append(fold_record(fold, fold_train, predictor.predict(fold_train)["rul_norm_pred"], preprocessor))
+    remove_stale_models(out_dir, keep={fold.model_file for fold, _ in folds})
+
+    leave_one_out = any(fold.held_out for fold, _ in folds)
+    predictions = pd.concat(parts)
+    metrics = write_rul_results(name, predictions, fold_info, leave_one_out, rul_cfg, params, out_dir)
+
+    print(f"[{name}] {EVALUATION_ZH[metrics['evaluation']]}，{len(folds)} 个模型，每个训练 "
+          f"{min(f['n_train'] for f in fold_info)}~{max(f['n_train'] for f in fold_info)} 个快照；"
+          f"测试 {len(predictions)} 个快照")
+    for line in interval_lines(metrics):
+        print(line)
     return metrics
 
 

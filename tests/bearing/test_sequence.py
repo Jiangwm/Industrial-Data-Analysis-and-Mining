@@ -1,5 +1,6 @@
 """RNN / LSTM 的特征序列：序列只在一个轴承内、由序号连续的快照构成，终点落在各自的划分窗口内，
-不足 10 个快照时用最早的快照补齐；网络输出形状；分类器与剩余寿命预测器的输出格式、保存与加载。"""
+不足 10 个快照时用最早的快照补齐并在输出中给出真实快照数；网络输出形状；分类器与剩余寿命预测器的输出格式、
+排序、保存与加载。"""
 
 from dataclasses import replace
 
@@ -12,8 +13,8 @@ from idam.bearing.metadata import FAILURE_LOCATIONS
 from idam.bearing.preprocessing import FeaturePreprocessor
 from idam.bearing.rul import rul_minutes
 from idam.bearing.sequence import (
-    HISTORY, SequenceFailureLocationClassifier, SequenceNet, SequenceRulPredictor, sequence_split_table,
-    sequence_windows,
+    HISTORY, SequenceFailureLocationClassifier, SequenceNet, SequenceRulPredictor, history_lengths,
+    sequence_split_table, sequence_windows,
 )
 from idam.bearing.splits import build_split_table, get_split_scheme
 
@@ -29,7 +30,7 @@ def window_keys(table: pd.DataFrame, windows: np.ndarray) -> list[list[tuple[str
     return [[keys[p] for p in row] for row in windows]
 
 
-# ---------- 序列窗口 ----------
+# ---------- 序列的构造 ----------
 
 
 def test_window_is_the_ten_consecutive_snapshots_of_the_same_bearing_ending_at_each_row():
@@ -55,6 +56,28 @@ def test_fewer_than_ten_snapshots_are_padded_by_repeating_the_earliest():
     assert row == [("Bearing1_5", 1)] * 7 + [("Bearing1_5", i) for i in (2, 3, 4)]
 
 
+def test_history_lengths_count_the_real_snapshots_of_each_sequence():
+    table = snapshots("Bearing1_1", range(1, 21))
+
+    lengths = history_lengths(sequence_windows(table, seq_len=10))
+
+    assert lengths.tolist() == [*range(1, 11), *[10] * 10]
+
+
+def test_max_history_keeps_only_the_latest_snapshots_and_pads_the_rest():
+    table = snapshots("Bearing1_1", range(1, 21))
+
+    windows = sequence_windows(table, seq_len=10, ends=[19], max_history=3)
+
+    # 第 20 个快照只用第 18~20 个，前面补 7 个第 18 个，等价于调用方只传入最近 3 个快照
+    (row,) = window_keys(table, windows)
+    assert row == [("Bearing1_1", 18)] * 8 + [("Bearing1_1", 19), ("Bearing1_1", 20)]
+    assert history_lengths(windows).tolist() == [3]
+    for bad in (0, 11):
+        with pytest.raises(ValueError, match="max_history"):
+            sequence_windows(table, seq_len=10, max_history=bad)
+
+
 def test_history_stops_at_a_gap_in_snapshot_indices():
     # 缺第 6、7 个快照：第 12 个快照的序列只用序号连续的第 8~12 个，再用第 8 个补齐
     table = snapshots("Bearing1_1", [*range(1, 6), *range(8, 21)])
@@ -75,12 +98,13 @@ def test_duplicate_snapshots_are_rejected():
 # ---------- 按划分方案构造序列终点（合成数据） ----------
 
 
-@pytest.fixture
-def condition_1(data_root, write_bearing):
-    # 默认信号：第 i 个快照的水平通道恒为 i，因此 h_mean 等于快照序号，可以核对特征与快照的对应
+@pytest.fixture(scope="module")
+def condition_1(module_data_root, module_write_bearing):
+    # 默认信号：第 i 个快照的水平通道恒为 i，因此 h_mean 等于快照序号，可以核对特征与快照的对应。
+    # 这些测试只读取数据，整个模块共用一份
     for bearing_id in CONDITION_1:
-        write_bearing(bearing_id)
-    return data_root
+        module_write_bearing(bearing_id)
+    return module_data_root
 
 
 def _keys(table: pd.DataFrame) -> list[tuple[str, int]]:
@@ -212,7 +236,7 @@ def test_classifier_gives_failure_location_confidence_and_all_four_probabilities
     pred = classifier.predict(table)
 
     prob_cols = [f"prob_{c}" for c in FAILURE_LOCATIONS]
-    assert list(pred.columns) == ["failure_location", "confidence", *prob_cols]
+    assert list(pred.columns) == ["failure_location", "confidence", *prob_cols, "n_history"]
     assert pred.index.equals(table.index)
     assert np.allclose(pred[prob_cols].sum(axis=1), 1)
     assert (pred["prob_inner_race"] == 0).all()
@@ -221,6 +245,44 @@ def test_classifier_gives_failure_location_confidence_and_all_four_probabilities
     # 只预测指定的终点时，结果与预测整张表后取这些行相同
     ends = table.index[[5, 40]]
     pd.testing.assert_frame_equal(classifier.predict(table, ends=ends), pred.loc[ends])
+
+
+def test_predictions_report_how_many_real_snapshots_each_sequence_has(classifier, rul_predictor):
+    # 两个轴承都从第 31 个快照开始：每个轴承的前 9 个终点之前不足 9 个快照，需要补齐
+    table = feature_table(seed=1)
+    expected = np.tile(np.minimum(np.arange(1, 31), 10), 2)
+
+    for model in (classifier, rul_predictor):
+        np.testing.assert_array_equal(model.predict(table)["n_history"], expected)
+
+
+def test_unsorted_snapshots_are_sorted_so_the_last_row_is_the_latest_snapshot(classifier, rul_predictor):
+    table = feature_table(seed=1)
+    shuffled = table.sample(frac=1, random_state=0)
+
+    for model in (classifier, rul_predictor):
+        # 输出按 (轴承, 快照序号) 排列，结果与传入排好序的表相同
+        pd.testing.assert_frame_equal(model.predict(shuffled), model.predict(table))
+        one_bearing = model.predict(shuffled[shuffled["bearing_id"] == "Bearing1_4"])
+        assert table.loc[one_bearing.index[-1], "snapshot_index"] == 60
+
+
+def test_empty_snapshot_table_is_reported(classifier, rul_predictor):
+    for model in (classifier, rul_predictor):
+        with pytest.raises(ValueError, match="快照特征表为空"):
+            model.predict(feature_table().iloc[:0])
+
+
+def test_max_history_predicts_as_if_only_the_latest_snapshots_were_passed(classifier, rul_predictor):
+    table = feature_table(seed=1)
+    b11 = table[table["bearing_id"] == "Bearing1_1"]
+    end = b11.index[b11["snapshot_index"] == 50]
+    recent = b11[b11["snapshot_index"].between(48, 50)]
+
+    for model in (classifier, rul_predictor):
+        limited = model.predict(table, ends=end, max_history=3)
+        assert limited["n_history"].tolist() == [3]
+        pd.testing.assert_frame_equal(limited, model.predict(recent, ends=end))
 
 
 def test_saved_classifier_reloads_with_identical_predictions(classifier, tmp_path):
@@ -241,7 +303,9 @@ def test_fewer_than_ten_snapshots_predict_as_if_the_first_were_repeated(classifi
     pred = classifier.predict(recent)
 
     assert len(pred) == 3
-    pd.testing.assert_frame_equal(pred.iloc[[-1]].reset_index(drop=True), classifier.predict(padded).iloc[[-1]].reset_index(drop=True))
+    assert pred["n_history"].tolist() == [1, 2, 3]
+    pd.testing.assert_frame_equal(pred.iloc[[-1]].reset_index(drop=True).drop(columns="n_history"),
+                                  classifier.predict(padded).iloc[[-1]].reset_index(drop=True).drop(columns="n_history"))
 
 
 def test_rul_predictor_gives_ensemble_point_estimate_and_interval_in_minutes(rul_predictor):
@@ -249,7 +313,7 @@ def test_rul_predictor_gives_ensemble_point_estimate_and_interval_in_minutes(rul
 
     pred = rul_predictor.predict(table)
 
-    assert list(pred.columns) == ["rul_norm_pred", "rul_pred_min", "rul_lower_min", "rul_upper_min"]
+    assert list(pred.columns) == ["rul_norm_pred", "rul_pred_min", "rul_lower_min", "rul_upper_min", "n_history"]
     assert pred.index.equals(table.index)
     assert (pred["rul_lower_min"] <= pred["rul_pred_min"]).all()
     assert (pred["rul_pred_min"] <= pred["rul_upper_min"]).all()

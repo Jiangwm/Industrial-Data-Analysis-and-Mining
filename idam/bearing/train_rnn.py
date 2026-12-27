@@ -16,13 +16,15 @@
                                 用 SequenceFailureLocationClassifier.load 加载
     train.log、history.csv      每个 epoch 的损失、准确率、学习率与用时
     metrics.json、predictions.csv、accuracy_over_progress.csv、confusion_matrix.png、accuracy_over_progress.png
-                                与随机森林 / SVM 格式相同（train_classifier.write_results）
+                                与随机森林 / SVM 格式相同（train_classifier.write_results）；metrics.json 另有
+                                n_padded（各子集需补齐的序列数）
     training_curves.png
+    history_check.csv           测试终点只用最近 10、5、3、1 个快照（其余补齐）时的准确率与平均置信度，
+                                训练中没有补齐的序列
 最后重写 <results_dir>/cls/<split>/summary.csv，与随机森林 / SVM、cnn1d 并列。
 """
 
 import argparse
-import os
 from pathlib import Path
 
 import matplotlib
@@ -31,34 +33,43 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 import torch
-from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from idam.bearing.fit_preprocessor import load_or_fit
 from idam.bearing.metadata import FAILURE_LOCATIONS
 from idam.bearing.preprocessing import FeaturePreprocessor
-from idam.bearing.sequence import CELLS, HISTORY, SequenceFailureLocationClassifier, sequence_split_table, sequence_windows
+from idam.bearing.sequence import (
+    CELLS, HISTORY, SequenceFailureLocationClassifier, history_check_lengths, n_padded, sequence_split_table,
+)
 from idam.bearing.splits import SPLIT_SCHEMES, get_split_scheme
 from idam.bearing.train_classifier import write_results, write_summary
-from idam.bearing.train_cnn import check_class_weight, class_weights
 from idam.config import load_config, project_path
 from idam.plotting import plot_training_curves
-from idam.training import Logger, fit, resolve_device, set_seed
+from idam.training import (
+    Logger, adamw_cosine, check_class_weight, class_weights, cross_entropy, device_name, fit, make_deterministic,
+    resolve_device, set_seed,
+)
 
 DEFAULT_CONFIG = "configs/bearing.toml"
 SUBSETS = ("train", "val", "test")
 SECTION = "rnn"  # configs/bearing.toml 中的配置节
 
 
-def n_padded(table: pd.DataFrame, ends: pd.Index, seq_len: int) -> int:
-    """以 ends 为终点的序列中，可用的连续快照不足 seq_len 个、需要用最早快照补齐的个数。"""
-    windows = sequence_windows(table, seq_len, ends)
-    return int(sum(len(set(row)) < seq_len for row in windows))
-
-
 def _accuracy(clf: SequenceFailureLocationClassifier, table: pd.DataFrame, rows: pd.DataFrame) -> float:
     pred = clf.predict(table, ends=rows.index)["failure_location"].to_numpy()
     return float((pred == rows["failure_location"].to_numpy()).mean())
+
+
+def history_check(clf: SequenceFailureLocationClassifier, table: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
+    """以 rows 为终点、只用最近 k 个快照（k 取 history_check_lengths，其余用最早的一个补齐）时的结果，每个 k 一行：
+    max_history、n、n_padded、accuracy、mean_confidence。等价于调用方只传入最近 k 个快照；训练中没有补齐的序列。"""
+    out = []
+    for k in history_check_lengths(clf.seq_len):
+        pred = clf.predict(table, ends=rows.index, max_history=k)
+        correct = pred["failure_location"].to_numpy() == rows["failure_location"].to_numpy()
+        out.append({"max_history": k, "n": len(rows), "n_padded": int((pred["n_history"] < clf.seq_len).sum()),
+                    "accuracy": float(correct.mean()), "mean_confidence": float(pred["confidence"].mean())})
+    return pd.DataFrame(out)
 
 
 def train_sequence_classifier(
@@ -69,8 +80,7 @@ def train_sequence_classifier(
     out_dir.mkdir(parents=True, exist_ok=True)
     log = Logger(out_dir / "train.log")
     set_seed(cfg["seed"])
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
+    make_deterministic()
 
     rows = {s: table[table["subset"] == s] for s in SUBSETS}
     fit_labels = pd.concat([rows["train"], rows["val"]])["failure_location"]
@@ -91,9 +101,8 @@ def train_sequence_classifier(
     }
     y_train = datasets["train"].tensors[1].numpy()
     weights = class_weights(cfg["class_weight"], y_train, len(classes), SECTION)
-    criterion = nn.CrossEntropyLoss(weight=None if weights is None else torch.tensor(weights, dtype=torch.float32, device=device))
-    optimizer = torch.optim.AdamW(clf.network.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg["epochs"])
+    criterion = cross_entropy(weights, device)
+    optimizer, scheduler = adamw_cosine(clf.network, cfg)
 
     padded = {s: n_padded(table, rows[s].index, cfg["seq_len"]) for s in SUBSETS}
     n_params = sum(p.numel() for p in clf.network.parameters())
@@ -114,7 +123,7 @@ def train_sequence_classifier(
 
     best = SequenceFailureLocationClassifier.load(out_dir / "model.joblib", device)
     test_rows = rows["test"]
-    pred = best.predict(table, ends=test_rows.index)
+    pred = best.predict(table, ends=test_rows.index).drop(columns="n_history")  # predictions.csv 与基线格式相同
     extra = {
         "n_train": len(rows["train"]),
         "train_accuracy": _accuracy(best, table, rows["train"]),
@@ -131,11 +140,13 @@ def train_sequence_classifier(
         "best_val_loss": result.best_val_loss,
         "train_seconds": float(history["seconds"].sum()),
         "device": str(device),
-        "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+        "device_name": device_name(device),
         "preprocessor_outputs": preprocessor.output_names,
         "params": cfg,
     }
     metrics = write_results(name, test_rows, pred, extra, bin_width, out_dir)
+    checked = history_check(best, table, test_rows)
+    checked.to_csv(out_dir / "history_check.csv", index=False)
 
     fig = plot_training_curves(history, f"{name} 训练曲线（序列级，最优 epoch {best_epoch}）")
     fig.savefig(out_dir / "training_curves.png", dpi=150)
@@ -144,6 +155,8 @@ def train_sequence_classifier(
     log(f"[{name}] 最优 epoch {best_epoch}，训练 {extra['train_seconds']:.1f} s；训练 / 验证准确率 "
         f"{extra['train_accuracy']:.3f} / {extra['val_accuracy']:.3f}；测试 Accuracy {metrics['accuracy']:.3f}，"
         f"Macro-F1 {metrics['macro_f1']:.3f}")
+    log(f"[{name}] 只用最近几个快照时的测试准确率（history_check.csv）：" + "，".join(
+        f"{r.max_history} 个 {r.accuracy:.3f}（平均置信度 {r.mean_confidence:.3f}）" for r in checked.itertuples()))
     log.close()
     return metrics
 
@@ -156,8 +169,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--epochs", type=int, help="覆盖 [rnn] epochs")
     parser.add_argument("--device", default="cuda", help="训练设备，默认 cuda；没有 GPU 时须显式指定 --device cpu")
     args = parser.parse_args(argv)
-    # cuBLAS 在 CUDA 上可复现所需，须在第一次调用 cuBLAS 前设置
-    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     device = resolve_device(args.device)
 
     config = load_config(args.config)

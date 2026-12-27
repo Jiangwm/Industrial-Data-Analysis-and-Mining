@@ -14,22 +14,22 @@
    训练一个 LSTM [rul.lstm] epochs 个 epoch，记录验证轴承上每个 epoch 的 MSE；取全部验证序列合并 MSE 最小的 epoch。
    测试轴承不参与这一步。
 2. 用该折全部训练轴承训练 n_members 个随机种子不同的 LSTM，学习率轨迹与第 1 步相同，在选出的 epoch 处停止。
-   点估计取各网络的平均，区间取 [rul] quantiles 分位数。
+   点估计取各网络的平均，区间取 [rul] quantiles 分位数（interval_method = "seed_ensemble_quantiles"）。这些网络用
+   相同的轴承训练，区间只反映随机种子带来的分歧，远窄于对新轴承的实际误差，不能当作剩余寿命的不确定范围。
 输出到 <results_dir>/rul/<split>/lstm/：
     model.joblib 或 model_<轴承>.joblib
                        SequenceRulPredictor（含该折的预处理器、健康基线与全部网络），命名同 train_rul，
                        诊断某轴承时用 train_rul.predictor_path 找到没见过它的那一折
     metrics.json、predictions.csv、rul_curves.png
-                       与随机森林 / GBR 格式相同
+                       与随机森林 / GBR 格式相同；metrics.json 另有 n_padded（需补齐的序列数）与 interval_method
     history.csv、train.log、validation_curves.png
                        每个 epoch 的训练与验证损失、内层验证曲线
+    history_check.csv  测试终点只用最近 10、5、3、1 个快照（其余补齐）时各评估区间的指标，训练中没有补齐的序列
 最后重写 <results_dir>/rul/<split>/summary.csv，lstm 与随机森林 / GBR 并列。
 """
 
 import argparse
 from dataclasses import replace
-import json
-import os
 from pathlib import Path
 import time
 
@@ -47,15 +47,21 @@ from torch.utils.data import DataLoader, TensorDataset
 from idam.bearing.fit_preprocessor import new_preprocessor
 from idam.bearing.preprocessing import FeaturePreprocessor, compute_health_baselines
 from idam.bearing.rul import DEFAULT_QUANTILES, interval_label, rul_metrics
-from idam.bearing.sequence import SequenceRulPredictor, history_table, locate_snapshots
+from idam.bearing.sequence import (
+    SequenceRulPredictor, history_check_lengths, history_table, locate_snapshots, n_padded,
+)
 from idam.bearing.splits import SPLIT_SCHEMES, build_split_table, get_split_scheme
-from idam.bearing.train_rul import ID_COLUMNS, Fold, _remove_stale_models, plan_folds, plot_rul_curves, write_summary
+from idam.bearing.train_rul import (
+    EVALUATION_ZH, ID_COLUMNS, Fold, fold_record, interval_lines, plan_folds, remove_stale_models, write_rul_results,
+    write_summary,
+)
 from idam.config import load_config, project_path
 from idam.plotting import use_chinese_font
-from idam.training import Logger, resolve_device, set_seed
+from idam.training import Logger, adamw_cosine, device_name, make_deterministic, resolve_device, set_seed
 
 DEFAULT_CONFIG = "configs/bearing.toml"
 MODEL_NAME = "lstm"
+INTERVAL_METHOD = "seed_ensemble_quantiles"  # 区间为随机种子不同的网络预测的分位数
 
 
 class _SequenceData:
@@ -75,6 +81,12 @@ class _SequenceData:
         x = predictor.inputs(self.history, ends=self.labels)
         return torch.from_numpy(x), torch.tensor(self.ends["rul_norm"].to_numpy(), dtype=torch.float32)
 
+    def predict(self, predictor: SequenceRulPredictor, max_history: int | None = None) -> pd.DataFrame:
+        """各终点的预测（行索引同 ends），不含 n_history 列。"""
+        pred = predictor.predict(self.history, ends=self.labels, max_history=max_history).drop(columns="n_history")
+        pred.index = self.ends.index
+        return pred
+
 
 def _new_predictor(preprocessor: FeaturePreprocessor, cfg: dict, quantiles) -> SequenceRulPredictor:
     return SequenceRulPredictor(MODEL_NAME, preprocessor, cfg["seq_len"], cfg["hidden_size"], cfg["num_layers"],
@@ -87,8 +99,7 @@ def fit_network(
 ) -> pd.DataFrame:
     """以 MSE 训练一个网络 n_epochs 个 epoch，返回每个 epoch 一行：epoch、train_loss、val_loss（无验证集时为 NaN）、
     lr、seconds。AdamW 的学习率按 cfg["epochs"] 余弦退火，n_epochs 更小时中途停止，与内层验证时的轨迹相同。"""
-    optimizer = torch.optim.AdamW(network.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg["epochs"])
+    optimizer, scheduler = adamw_cosine(network, cfg)
     criterion = nn.MSELoss()
     loader = DataLoader(TensorDataset(*train), batch_size=cfg["batch_size"], shuffle=True,
                         generator=torch.Generator().manual_seed(seed))
@@ -144,10 +155,6 @@ def select_epochs(
     return best, curves
 
 
-def _rmse(a, b) -> float:
-    return float(np.sqrt(np.mean((np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)) ** 2)))
-
-
 def plot_validation_curves(curves: pd.DataFrame, selected: dict[str, int], title: str) -> Figure:
     """每折一条内层合并验证 RMSE（归一化剩余寿命）随 epoch 的曲线，圆点为选出的 epoch。"""
     use_chinese_font()
@@ -165,6 +172,16 @@ def plot_validation_curves(curves: pd.DataFrame, selected: dict[str, int], title
     return fig
 
 
+def history_check(checks: pd.DataFrame, intervals) -> pd.DataFrame:
+    """checks 为各 max_history 下测试终点的预测（ID_COLUMNS、预测列与 max_history），返回每个 max_history、
+    每个评估区间一行的指标（同 summary.csv）。"""
+    rows = []
+    for k, part in checks.groupby("max_history", sort=False):
+        for label, m in rul_metrics(part, intervals).items():
+            rows.append({"max_history": k, "interval": label} | {c: v for c, v in m.items() if c != "per_bearing"})
+    return pd.DataFrame(rows)
+
+
 def train_lstm(
     folds: list[Fold], ends: pd.DataFrame, history: pd.DataFrame, baselines: pd.DataFrame, settings: dict,
     rul_cfg: dict, out_dir: Path, device: torch.device,
@@ -173,17 +190,20 @@ def train_lstm(
     history 为覆盖全部终点序列的连续快照特征表（history_table），out_dir 为 <results_dir>/rul/<划分方案>/lstm。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     log = Logger(out_dir / "train.log")
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
+    make_deterministic()
     cfg = rul_cfg[MODEL_NAME]
     intervals = rul_cfg["eval_intervals"]
     quantiles = rul_cfg.get("quantiles", DEFAULT_QUANTILES)
     train_all, test_all = ends[ends["subset"] == "train"], ends[ends["subset"] == "test"]
     leave_one_out = any(fold.held_out for fold in folds)
+    # 序列不跨轴承，一个终点是否需要补齐与它在哪一折无关
+    padded = {s: n_padded(history, locate_snapshots(history, rows), cfg["seq_len"])
+              for s, rows in (("train", train_all), ("test", test_all))}
     log(f"[{MODEL_NAME}] 设备 {device}，{len(folds)} 折，每折内层留一验证 {cfg['epochs']} epochs，"
-        f"再训练 {cfg['n_members']} 个随机种子不同的网络；序列 {cfg['seq_len']} 个快照")
+        f"再训练 {cfg['n_members']} 个随机种子不同的网络；序列 {cfg['seq_len']} 个快照，"
+        f"需补齐的终点 train/test = {padded['train']}/{padded['test']}")
 
-    parts, fold_info, histories, inner_curves, selected = [], [], [], [], {}
+    parts, checks, fold_info, histories, inner_curves, selected = [], [], [], [], [], {}
     start = time.perf_counter()
     for fold in folds:
         fold_name = fold.held_out or "all"
@@ -209,21 +229,12 @@ def train_lstm(
         predictor.info = {"split": out_dir.parent.name, "held_out": fold.held_out, "epochs": n_epochs}
         predictor.save(out_dir / fold.model_file)
 
-        pred = predictor.predict(test.history, ends=test.labels)
-        pred.index = test.ends.index
-        parts.append(pd.concat([test.ends[ID_COLUMNS], pred], axis=1))
-        train_pred = predictor.predict(train.history, ends=train.labels)["rul_norm_pred"]
-        info = {
-            "model_file": fold.model_file,
-            "train_bearings": list(fold.train_bearings),
-            "test_bearings": list(fold.test_bearings),
-            "n_train": len(train.ends),
-            "train_rul_norm_range": [float(train.ends["rul_norm"].min()), float(train.ends["rul_norm"].max())],
-            "train_rmse_norm": _rmse(train_pred, train.ends["rul_norm"]),
-            "preprocessor_outputs": preprocessor.output_names,
-            "epochs": n_epochs,
-            "train_seconds": seconds,
-        }
+        parts.append(pd.concat([test.ends[ID_COLUMNS], test.predict(predictor)], axis=1))
+        for k in history_check_lengths(cfg["seq_len"]):
+            pred = test.predict(predictor, max_history=k)
+            checks.append(pd.concat([test.ends[ID_COLUMNS], pred], axis=1).assign(max_history=k))
+        info = fold_record(fold, train.ends, train.predict(predictor)["rul_norm_pred"], preprocessor)
+        info |= {"epochs": n_epochs, "train_seconds": seconds}
         if not curves.empty:
             at_best = curves[curves["epoch"] == n_epochs].set_index("validation_bearing")
             info["validation_bearings"] = at_best.index.tolist()
@@ -234,42 +245,33 @@ def train_lstm(
         log(f"[{MODEL_NAME}] 留出 {fold_name}：训练 {len(fold.train_bearings)} 个轴承 {len(train.ends)} 个序列，"
             f"选出 {n_epochs} epochs，{seconds:.1f} s；测试 {len(test.ends)} 个序列")
     total_seconds = time.perf_counter() - start
-    _remove_stale_models(out_dir, keep={fold.model_file for fold in folds})
+    remove_stale_models(out_dir, keep={fold.model_file for fold in folds})
     pd.concat(histories, ignore_index=True).to_csv(out_dir / "history.csv", index=False)
-    predictions = pd.concat(parts)
-    predictions.to_csv(out_dir / "predictions.csv", index=False)
 
-    metrics = {
-        "model": MODEL_NAME,
-        "split": out_dir.parent.name,
-        "evaluation": "leave_one_bearing_out" if leave_one_out else "single_model",
-        "train_progress": list(rul_cfg["train_progress"]),
-        "n_test": len(predictions),
-        "test_rul_norm_pred_range": [float(predictions["rul_norm_pred"].min()), float(predictions["rul_norm_pred"].max())],
-        "quantiles": list(quantiles),
-        "intervals": rul_metrics(predictions, intervals),
-        "folds": fold_info,
+    predictions = pd.concat(parts)
+    extra = {
         "n_members": cfg["n_members"],
+        "interval_method": INTERVAL_METHOD,
+        "n_padded": padded,
         "train_seconds": total_seconds,
         "device": str(device),
-        "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
-        "params": cfg,
+        "device_name": device_name(device),
     }
-    (out_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    how = "按轴承留一" if leave_one_out else "单模型"
-    fig = plot_rul_curves(predictions, intervals, quantiles, f"{MODEL_NAME} 测试轴承剩余寿命预测（{out_dir.parent.name}，{how}）")
-    fig.savefig(out_dir / "rul_curves.png", dpi=150)
-    plt.close(fig)
+    metrics = write_rul_results(MODEL_NAME, predictions, fold_info, leave_one_out, rul_cfg, cfg, out_dir, extra)
     if inner_curves:
         fig = plot_validation_curves(pd.concat(inner_curves), selected, f"{MODEL_NAME} 内层按轴承留一的验证曲线")
         fig.savefig(out_dir / "validation_curves.png", dpi=150)
         plt.close(fig)
+    checked = history_check(pd.concat(checks), intervals)
+    checked.to_csv(out_dir / "history_check.csv", index=False)
 
-    log(f"[{MODEL_NAME}] {how}，{len(folds)} 个模型，共 {total_seconds:.1f} s；测试 {len(predictions)} 个快照")
-    for label, m in metrics["intervals"].items():
-        log(f"  {label}：n={m['n']}，RMSE {m['rmse']:.1f} min，MAE {m['mae']:.1f} min，"
-            f"PHM Score {m['phm_score']:.3g}，区间覆盖率 {m['interval_coverage']:.2f}")
+    log(f"[{MODEL_NAME}] {EVALUATION_ZH[metrics['evaluation']]}，{len(folds)} 个模型，共 {total_seconds:.1f} s；"
+        f"测试 {len(predictions)} 个快照")
+    for line in interval_lines(metrics):
+        log(line)
+    log(f"[{MODEL_NAME}] 只用最近几个快照时的 RMSE（history_check.csv）：" + "；".join(
+        f"{k} 个 " + "、".join(f"{r.interval} {r.rmse:.1f} min" for r in rows.itertuples())
+        for k, rows in checked.groupby("max_history", sort=False)))
     log.close()
     return metrics
 
@@ -281,7 +283,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--epochs", type=int, help="覆盖 [rul.lstm] epochs")
     parser.add_argument("--device", default="cuda", help="训练设备，默认 cuda；没有 GPU 时须显式指定 --device cpu")
     args = parser.parse_args(argv)
-    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # cuBLAS 在 CUDA 上可复现所需
     device = resolve_device(args.device)
 
     config = load_config(args.config)

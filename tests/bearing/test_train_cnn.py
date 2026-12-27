@@ -9,7 +9,8 @@ import torch
 
 from idam.bearing.cnn import CnnFailureLocationClassifier, load_signals
 from idam.bearing.metadata import BEARINGS, FAILURE_LOCATIONS
-from idam.bearing.train_cnn import class_weights, main
+from idam.bearing.train_cnn import main
+from idam.training import class_weights
 
 CONDITION_1 = ("Bearing1_1", "Bearing1_2", "Bearing1_3", "Bearing1_4", "Bearing1_5")
 
@@ -108,10 +109,10 @@ def test_class_weight_is_either_balanced_or_none():
     y = np.array([0, 0, 0, 1])
 
     # balanced 同 scikit-learn：n / (类别数 × 该类片段数)
-    np.testing.assert_allclose(class_weights("balanced", y, 2), [4 / 6, 4 / 2])
-    assert class_weights("none", y, 2) is None
-    with pytest.raises(ValueError, match="'balanced' 或 'none'"):
-        class_weights("balance", y, 2)
+    np.testing.assert_allclose(class_weights("balanced", y, 2, "cnn"), [4 / 6, 4 / 2])
+    assert class_weights("none", y, 2, "cnn") is None
+    with pytest.raises(ValueError, match=r"\[cnn\] class_weight 应为 'balanced' 或 'none'"):
+        class_weights("balance", y, 2, "cnn")
 
 
 def test_misspelled_class_weight_is_reported_before_reading_data(tmp_path):

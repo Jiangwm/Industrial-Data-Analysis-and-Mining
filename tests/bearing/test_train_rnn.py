@@ -78,7 +78,7 @@ def test_training_run_writes_baseline_format_results_and_reloadable_models(confi
         out = split_dir / name
         for filename in ("model.joblib", "train.log", "history.csv", "metrics.json", "predictions.csv",
                          "accuracy_over_progress.csv", "confusion_matrix.png", "accuracy_over_progress.png",
-                         "training_curves.png"):
+                         "training_curves.png", "history_check.csv"):
             assert (out / filename).exists(), f"{name}/{filename}"
         assert pd.read_csv(out / "history.csv")["epoch"].tolist() == [1, 2]
 
@@ -89,6 +89,12 @@ def test_training_run_writes_baseline_format_results_and_reloadable_models(confi
         assert metrics["n_padded"] == {"train": 0, "val": 0, "test": 0}
         assert (metrics["device"], metrics["device_name"]) == ("cpu", None)
         assert len(metrics["confusion_matrix"]) == 4
+
+        # 只用最近 10、5、3、1 个快照时的测试结果；10 个时与 metrics.json 相同
+        check = pd.read_csv(out / "history_check.csv")
+        assert check["max_history"].tolist() == [10, 5, 3, 1]
+        assert check["n"].tolist() == [93] * 4 and check["n_padded"].tolist() == [0, 93, 93, 93]
+        assert check["accuracy"].iloc[0] == pytest.approx(metrics["accuracy"])
 
         predictions = pd.read_csv(out / "predictions.csv")
         assert list(predictions.columns) == [

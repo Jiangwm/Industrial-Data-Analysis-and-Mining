@@ -44,6 +44,11 @@ def interval_label(interval: Sequence[float]) -> str:
     return f"{lo * 100:g}%~{hi * 100:g}%"
 
 
+def rmse(pred, true) -> float:
+    """均方根误差，按 float64 计算。"""
+    return float(np.sqrt(np.mean((np.asarray(pred, dtype=np.float64) - np.asarray(true, dtype=np.float64)) ** 2)))
+
+
 def _point_metrics(part: pd.DataFrame) -> dict:
     true, pred = part["rul_min"].to_numpy(dtype=np.float64), part["rul_pred_min"].to_numpy(dtype=np.float64)
     err = pred - true

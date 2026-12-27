@@ -1,11 +1,13 @@
-"""PyTorch 训练的公共部分：训练设备检查、随机种子、训练日志、一个 epoch 的训练 / 评估循环（支持混合精度）、
-按验证集选最优 epoch 的训练循环。
+"""PyTorch 训练的公共部分：训练设备检查、随机种子与确定性设置、训练日志、交叉熵的类别权重、AdamW 与余弦退火、
+一个 epoch 的训练 / 评估循环（支持混合精度）、按验证集选最优 epoch 的训练循环。
 
-NEU 分类（idam.neu.train_classifier）与轴承 1D-CNN（idam.bearing.train_cnn）共用。
+NEU 分类（idam.neu.train_classifier）与轴承 1D-CNN、RNN / LSTM（idam.bearing.train_cnn、train_rnn、
+train_rul_lstm）共用。
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import random
 import time
@@ -13,6 +15,9 @@ import time
 import numpy as np
 import pandas as pd
 import torch
+from torch import nn
+
+CLASS_WEIGHTS = ("balanced", "none")  # [cnn]、[rnn] class_weight 的可选值
 
 
 def resolve_device(name: str) -> torch.device:
@@ -22,11 +27,57 @@ def resolve_device(name: str) -> torch.device:
     return torch.device(name)
 
 
+def device_name(device: torch.device) -> str | None:
+    """GPU 型号，写入 metrics.json；CPU 上为 None。"""
+    return torch.cuda.get_device_name(device) if device.type == "cuda" else None
+
+
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+def make_deterministic() -> None:
+    """让 CUDA 上的训练可复现：cuBLAS 使用固定大小的工作区（CUBLAS_WORKSPACE_CONFIG，已设置时不覆盖），
+    cuDNN 不按速度自动选算法、只用确定性算法。须在第一次调用 cuBLAS 之前执行，即在网络第一次前向之前。"""
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+
+
+def check_class_weight(mode: str, section: str) -> str:
+    """[section] class_weight 只能取 CLASS_WEIGHTS 中的值，拼错时报 ValueError，避免悄悄关掉类别加权。
+
+    section 为配置节名（如 "cnn"、"rnn"），只用于报错信息。
+    """
+    if mode not in CLASS_WEIGHTS:
+        raise ValueError(f"[{section}] class_weight 应为 {' 或 '.join(map(repr, CLASS_WEIGHTS))}，实际为 {mode!r}")
+    return mode
+
+
+def class_weights(mode: str, y: np.ndarray, n_classes: int, section: str) -> np.ndarray | None:
+    """交叉熵的类别权重。y 为每个训练单元的类别下标（1D-CNN 为片段，RNN / LSTM 为序列）。
+
+    "balanced" 与 scikit-learn 相同：第 c 类的权重为 len(y) / (n_classes × y 中第 c 类的个数)；
+    "none" 不加权，返回 None。
+    """
+    if check_class_weight(mode, section) == "none":
+        return None
+    counts = np.bincount(y, minlength=n_classes)
+    return len(y) / (n_classes * counts)
+
+
+def cross_entropy(weights: np.ndarray | None, device: torch.device) -> nn.CrossEntropyLoss:
+    """按 class_weights 的结果加权的交叉熵；weights 为 None 时不加权。"""
+    return nn.CrossEntropyLoss(weight=None if weights is None else torch.tensor(weights, dtype=torch.float32, device=device))
+
+
+def adamw_cosine(network: nn.Module, cfg: dict):
+    """AdamW（cfg 的 lr、weight_decay）与在 cfg["epochs"] 个 epoch 内余弦退火到 0 的学习率，返回 (optimizer, scheduler)。"""
+    optimizer = torch.optim.AdamW(network.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+    return optimizer, torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg["epochs"])
 
 
 class Logger:
