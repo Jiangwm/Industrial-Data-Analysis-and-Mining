@@ -147,3 +147,15 @@ def read_voc_boxes(xml_path: str | Path) -> list[Box]:
         coords = (float(bndbox.findtext(k)) for k in ("xmin", "ymin", "xmax", "ymax"))
         boxes.append(Box(obj.findtext("name").strip(), *coords))
     return boxes
+
+
+def read_voc_size(xml_path: str | Path) -> tuple[int, int] | None:
+    """VOC 标注 <size> 中的 (宽, 高)；没有 <size>、缺少宽或高、或宽高不为正时返回 None。"""
+    size = ET.parse(xml_path).getroot().find("size")
+    if size is None:
+        return None
+    try:
+        width, height = (int(float(size.findtext(k))) for k in ("width", "height"))
+    except (TypeError, ValueError):
+        return None
+    return (width, height) if width > 0 and height > 0 else None

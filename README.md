@@ -15,7 +15,7 @@ Industrial-Data-Analysis-and-Mining/
 ├── pyproject.toml             # 项目包 idam 与 pytest 配置
 ├── idam/                      # 项目源码包（可复用逻辑）
 │   ├── bearing/               # XJTU-SY：元数据、快照特征表、划分方案、包络谱、导出命令
-│   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练与对照实验命令、探索绘图
+│   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练与对照实验命令、探索绘图、YOLO 转换与检测器
 ├── configs/                   # 配置文件（bearing.toml、neu.toml：数据目录、划分方案、训练超参数）
 ├── notebooks/                 # 探索分析 notebook（只调用 idam 中的函数）
 ├── tests/                     # pytest 测试，测试数据在临时目录中生成
@@ -74,6 +74,15 @@ conda run -n agents python -m idam.neu.train_classifier --model resnet18 --epoch
 conda run -n agents python -m idam.neu.ablation
 conda run -n agents python -m idam.neu.ablation --group lr --variant step --seed 42   # 只跑一个组的一个方案、一个种子
 conda run -n agents python -m idam.neu.ablation --summary-only                        # 不训练，由已有结果重新生成对比表与曲线
+
+# 按共用划分表把 NEU-DET 的 VOC 标注转换为 YOLO 格式，写入 results/neu/yolo/（images/、labels/、data.yaml、counts.csv）
+conda run -n agents python -m idam.neu.export_yolo
+
+# 训练 YOLO11n（GPU，输入 416，超参数见 configs/neu.toml 的 [detector]），在测试集上评估 mAP、各类 AP 并测速，结果写入 results/neu/det/yolo11n/
+# 训练前会自动重新生成 results/neu/yolo/；COCO 预训练权重 yolo11n.pt 首次运行时下载到 results/neu/det/pretrained/
+conda run -n agents python -m idam.neu.train_detector
+conda run -n agents python -m idam.neu.train_detector --epochs 3 --name try   # 快速试跑，输出到 results/neu/det/try/
+conda run -n agents python -m idam.neu.train_detector --eval-only             # 不训练，用已有 best.pt 重新评估与测速
 ```
 
 - 轴承数据探索与特征筛选见 `notebooks/bearing_eda.ipynb`（先运行 `fit_preprocessor`），NEU 数据探索见 `notebooks/neu_eda.ipynb`，图片同时保存到 `docs/report/figures/`。

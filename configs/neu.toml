@@ -66,3 +66,40 @@ label = "Focal Loss（γ = 2）"
 # 各缺陷类别训练图片数相同（各 210 张），不设 alpha
 schedule = { name = "fixed" }
 loss = { name = "focal", gamma = 2.0 }
+
+# NEU-DET 缺陷检测（工单 #11，python -m idam.neu.train_detector）。
+# 按共用划分表生成 <results_dir>/yolo/（同 python -m idam.neu.export_yolo），输出到 <results_dir>/det/<name>/。
+[detector]
+name = "yolo11n"
+weights = "yolo11n.pt"   # Ultralytics 的 COCO 预训练权重；不存在时下载到 <results_dir>/det/pretrained/
+imgsz = 416              # 训练、评估、推理的输入尺寸（200 × 200 原图放大到 416）
+conf = 0.25              # 推理（测速、部署阈值统计、质检智能体）的置信度阈值；mAP 由 Ultralytics 在 conf = 0.001 下计算
+iou = 0.5                # 推理时 NMS 的 IoU 阈值（Ultralytics 8.4 predict 的默认值）
+match_iou = 0.5          # 部署阈值统计中检出框与标注框的匹配阈值，与 mAP@0.5 一致
+fps_warmup = 20          # 测速前先在前 20 张测试图上预热
+
+# 原样传给 Ultralytics model.train()；model、data、imgsz、project、name、exist_ok、device 由 train_detector 设置
+[detector.train]
+epochs = 300             # 每个 epoch 约 4.4 s（RTX 4070 Laptop），共约 25 min
+batch = 16
+patience = 0             # 0 表示不早停：保证最后 close_mosaic 个 epoch（关闭 Mosaic）一定会跑到
+close_mosaic = 10        # 最后 10 个 epoch 关闭 Mosaic，让模型适应不拼接的原图
+optimizer = "SGD"        # 显式指定：auto 按名义迭代数切换（≤ 10000 次用 AdamW，否则 MuSGD），本配置为 6000 次
+lr0 = 0.01               # Ultralytics 默认的 SGD 初始学习率与动量，线性衰减到 lr0 × lrf（lrf 默认 0.01）
+momentum = 0.937
+seed = 42
+deterministic = true
+workers = 4
+amp = true
+plots = true
+# 增强：以翻转和轻微亮度 / 对比度扰动为主
+hsv_h = 0.0              # 灰度图的饱和度为 0，色调和饱和度扰动不起作用，关掉
+hsv_s = 0.0
+hsv_v = 0.2              # 亮度乘以 [0.8, 1.2] 内的随机倍数，灰度的均值和对比度同比例变化（默认 0.4）
+fliplr = 0.5             # 钢带表面缺陷没有固定的左右、上下方向，两种翻转都用
+flipud = 0.5
+degrees = 0.0            # 不做任意角度旋转：轴对齐框旋转后外接框变松，细长的划痕框尤其明显
+translate = 0.1          # 平移与缩放保持 Ultralytics 默认值，Mosaic 拼图后靠它裁回 416
+scale = 0.5
+mosaic = 1.0             # 前 290 个 epoch 每张训练图都做 Mosaic
+mixup = 0.0
