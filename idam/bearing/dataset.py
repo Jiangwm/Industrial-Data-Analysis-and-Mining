@@ -64,6 +64,15 @@ def _indices_in_progress(lifetime: int, progress: tuple[float, float]) -> range:
     return range(max(first, 1), min(last, lifetime) + 1)
 
 
+def snapshot_features(signal: np.ndarray) -> dict[str, float]:
+    """一个快照（形状 (点数, 2)，见 load_snapshot）两个通道的全部特征，列名为 h_<特征>、v_<特征>。"""
+    return {
+        f"{channel}_{name}": value
+        for col, channel in enumerate(CHANNELS)
+        for name, value in channel_features(signal[:, col], FS).items()
+    }
+
+
 def _snapshot_row(bearing: Bearing, index: int, path: Path, with_features: bool = True) -> dict:
     n = bearing.lifetime_min
     row = {
@@ -77,11 +86,7 @@ def _snapshot_row(bearing: Bearing, index: int, path: Path, with_features: bool 
     }
     if not with_features:
         return row
-    data = _load_snapshot(path)
-    for col, channel in enumerate(CHANNELS):
-        for name, value in channel_features(data[:, col], FS).items():
-            row[f"{channel}_{name}"] = value
-    return row
+    return row | snapshot_features(_load_snapshot(path))
 
 
 def _evenly_spaced(indices: range, max_snapshots: int | None) -> list[int]:
