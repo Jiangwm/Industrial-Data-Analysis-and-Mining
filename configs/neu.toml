@@ -51,7 +51,8 @@ loss = { name = "cross_entropy" }
 
 [ablation.variants.warmup_cosine]
 label = "warmup + 余弦退火"
-# 前 3 个 epoch 从 0.1 × lr 线性升到 lr（1e-5、4e-5、7e-5），之后 27 个 epoch 从 1e-4 余弦退火到 eta_min
+# 前 3 个 epoch 从 0.1 × lr 线性升到 lr（1e-5、4e-5、7e-5），之后 27 个 epoch 从 1e-4 余弦退火，
+# 第 30 个 epoch 约为 3.4e-7，训练结束后的那次更新才降到 eta_min
 schedule = { name = "warmup_cosine", warmup_epochs = 3, start_factor = 0.1, eta_min = 0.0 }
 loss = { name = "cross_entropy" }
 

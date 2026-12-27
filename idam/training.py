@@ -76,11 +76,11 @@ def cross_entropy(weights: np.ndarray | None, device: torch.device) -> nn.CrossE
 
 
 class FocalLoss(nn.Module):
-    """多分类 Focal Loss（Lin et al., 2017）：FL = −α_y · (1 − p_y)^γ · log p_y，对样本取平均。
+    """多分类 Focal Loss（Lin et al., 2017）：FL = −α_y · (1 − p_y)^γ · log p_y，对一个 batch 内的每个输入取平均。
 
-    p_y 为真实类别的 softmax 概率。(1 − p_y)^γ 压低已分对、置信度高的样本的损失，γ 越大压得越多；
+    p_y 为真实类别的 softmax 概率。(1 − p_y)^γ 压低已分对、置信度高的输入的损失，γ 越大压得越多；
     γ = 0 且不给 alpha 时等于交叉熵。alpha 为各类别的权重（长度为类别数），不给时都为 1。
-    给 alpha 时按样本数取平均，而 nn.CrossEntropyLoss(weight=...) 除以权重之和，两者不同。
+    给 alpha 时除以 batch 内的输入个数，而 nn.CrossEntropyLoss(weight=...) 除以权重之和，两者不同。
     在 float32 下计算，混合精度训练时不受 float16 精度影响。
     """
 
@@ -100,9 +100,14 @@ class FocalLoss(nn.Module):
         return loss.mean()
 
 
+def adamw(network: nn.Module, cfg: dict) -> torch.optim.AdamW:
+    """network 全部参数的 AdamW，学习率与 weight decay 取 cfg 的 lr、weight_decay。"""
+    return torch.optim.AdamW(network.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+
+
 def adamw_cosine(network: nn.Module, cfg: dict):
     """AdamW（cfg 的 lr、weight_decay）与在 cfg["epochs"] 个 epoch 内余弦退火到 0 的学习率，返回 (optimizer, scheduler)。"""
-    optimizer = torch.optim.AdamW(network.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+    optimizer = adamw(network, cfg)
     return optimizer, torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg["epochs"])
 
 
@@ -123,9 +128,9 @@ class Logger:
 
 @dataclass
 class EpochResult:
-    loss: float  # criterion 的样本平均
+    loss: float  # criterion 在全部输入上的平均
     accuracy: float
-    nll: float  # 交叉熵（负对数似然）的样本平均：不加类别权重、不做 label smoothing，可在不同损失函数之间比较
+    nll: float  # 交叉熵（负对数似然）在全部输入上的平均：不加类别权重、不做 label smoothing，可在不同损失函数之间比较
     labels: list[int]
     preds: list[int]
 

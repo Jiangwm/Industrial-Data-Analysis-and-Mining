@@ -35,7 +35,7 @@ from idam.neu.export_split import split_from_config, write_split
 from idam.neu.metadata import CLASS_NAMES, CLASS_ZH
 from idam.neu.models import CLASSIFIERS, build_classifier
 from idam.plotting import plot_confusion_matrix, plot_training_curves
-from idam.training import Logger, fit, resolve_device, run_epoch, set_seed
+from idam.training import Logger, adamw, fit, resolve_device, run_epoch, set_seed
 
 DEFAULT_CONFIG = "configs/neu.toml"
 
@@ -57,17 +57,30 @@ def make_loaders(datasets: dict[str, NeuClsDataset], cfg: dict, device: torch.de
     }
 
 
+def use_amp(cfg: dict, device: torch.device) -> bool:
+    """cfg["amp"] 为真且在 GPU 上训练时用混合精度。"""
+    return bool(cfg["amp"]) and device.type == "cuda"
+
+
+def list_misclassified(image_ids: list[str], labels: list[int], preds: list[int]) -> list[dict]:
+    """预测类别与真实类别不同的图片：[{"image_id", "true", "pred"}]，类别为英文名，按 image_ids 的顺序。"""
+    return [
+        {"image_id": image_id, "true": CLASS_NAMES[t], "pred": CLASS_NAMES[p]}
+        for image_id, t, p in zip(image_ids, labels, preds) if t != p
+    ]
+
+
 def train_one(name: str, split: pd.DataFrame, cfg: dict, out_dir: Path, device: torch.device) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     log = Logger(out_dir / "train.log")
     set_seed(cfg["seed"])
-    amp = bool(cfg["amp"]) and device.type == "cuda"
+    amp = use_amp(cfg, device)
 
     datasets = make_datasets(split)
     loaders = make_loaders(datasets, cfg, device)
 
     model = build_classifier(name, len(CLASS_NAMES)).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+    optimizer = adamw(model, cfg)
     criterion = nn.CrossEntropyLoss()
 
     def save_best(epoch: int, val_acc: float, val_loss: float) -> None:
@@ -96,10 +109,7 @@ def train_one(name: str, split: pd.DataFrame, cfg: dict, out_dir: Path, device: 
         "best_val_loss": result.best_val_loss,
         "test_loss": test_loss,
         "crazing_vs_rolled_in_scale": confusion_between(metrics, "crazing", "rolled-in_scale"),
-        "misclassified": [
-            {"image_id": image_id, "true": CLASS_NAMES[t], "pred": CLASS_NAMES[p]}
-            for image_id, t, p in zip(datasets["test"].image_ids, labels, preds) if t != p
-        ],
+        "misclassified": list_misclassified(datasets["test"].image_ids, labels, preds),
         "config": cfg,
     })
     (out_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")

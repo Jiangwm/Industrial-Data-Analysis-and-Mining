@@ -10,14 +10,14 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from idam.training import FocalLoss, fit, run_epoch
 
-# 两个样本的 softmax 概率，logits 取其对数：真实类别的概率分别为 0.5 和 0.6
+# 两个输入的 softmax 概率，logits 取其对数：真实类别的概率分别为 0.5 和 0.6
 PROBS = torch.tensor([[0.5, 0.25, 0.25], [0.1, 0.6, 0.3]])
 LOGITS = PROBS.log()
 TARGETS = torch.tensor([0, 1])
 
 
 def test_focal_loss_matches_hand_computed_value():
-    # FL = −(1 − p)^γ log p，对样本取平均
+    # FL = −(1 − p)^γ log p，对每个输入取平均
     expected = (0.5**2 * math.log(1 / 0.5) + 0.4**2 * math.log(1 / 0.6)) / 2
 
     assert FocalLoss(gamma=2)(LOGITS, TARGETS).item() == pytest.approx(expected, rel=1e-6)
@@ -28,7 +28,7 @@ def test_focal_loss_default_gamma_is_2():
     assert FocalLoss()(LOGITS, TARGETS).item() == pytest.approx(FocalLoss(gamma=2)(LOGITS, TARGETS).item())
 
 
-def test_focal_loss_alpha_weights_each_sample_by_its_true_class():
+def test_focal_loss_alpha_weights_each_input_by_its_true_class():
     alpha = [0.2, 0.5, 0.3]
     expected = (0.2 * 0.5**2 * math.log(1 / 0.5) + 0.5 * 0.4**2 * math.log(1 / 0.6)) / 2
 
@@ -61,7 +61,7 @@ def test_focal_loss_rejects_negative_gamma():
 def _toy_loaders():
     gen = torch.Generator().manual_seed(0)
     x, y = torch.randn(10, 4, generator=gen), torch.arange(10) % 3
-    loader = DataLoader(TensorDataset(x, y), batch_size=4)  # 最后一批只有 2 个样本
+    loader = DataLoader(TensorDataset(x, y), batch_size=4)  # 最后一批只有 2 个输入
     return x, y, {"train": loader, "val": loader}
 
 
