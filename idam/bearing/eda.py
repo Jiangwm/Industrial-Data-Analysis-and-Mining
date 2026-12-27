@@ -12,7 +12,8 @@ import pandas as pd
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 
-from idam.bearing.metadata import CONDITIONS, FAILURE_LOCATION_ZH, FS, get_bearing, fault_frequencies
+from idam.bearing.metadata import CONDITIONS, FAILURE_LOCATION_ZH, FS, bearing_fault_frequencies, get_bearing
+from idam.bearing.splits import get_split_scheme
 from idam.bearing.spectrum import envelope_spectrum, one_sided_spectrum
 from idam.plotting import use_chinese_font
 
@@ -36,7 +37,7 @@ def plot_snapshot(
     use_chinese_font()
     bearing = get_bearing(bearing_id)
     shaft_freq = CONDITIONS[bearing.condition].shaft_freq
-    freqs_fault = fault_frequencies(shaft_freq)
+    freqs_fault = bearing_fault_frequencies(bearing_id)
     lifetime = bearing.lifetime_min
     t = np.arange(signal.shape[0]) / FS
 
@@ -71,17 +72,18 @@ def plot_snapshot(
     return fig
 
 
-def envelope_peaks(signal: np.ndarray, bearing_id: str, tolerance: float = 2.0, harmonics: int = 3) -> pd.DataFrame:
-    """包络谱在各故障特征频率及其倍频附近 ±tolerance Hz 内的峰值，以及该峰值相对 5~600 Hz 包络谱中位数的倍数。
+def envelope_peaks(
+    signal: np.ndarray, bearing_id: str, tolerance: float = 2.0, harmonics: int = 3, max_freq: float = 600.0
+) -> pd.DataFrame:
+    """包络谱在各故障特征频率及其倍频附近 ±tolerance Hz 内的峰值，以及该峰值相对 5 Hz ~ max_freq 包络谱中位数的倍数。
 
     行为 FTF/BPFO/BPFI/BSF 与倍频，列为水平、竖直通道的峰值频率与倍数。
     """
-    bearing = get_bearing(bearing_id)
-    freqs_fault = fault_frequencies(CONDITIONS[bearing.condition].shaft_freq)
+    freqs_fault = bearing_fault_frequencies(bearing_id)
     rows = {}
     for col, name in enumerate(CHANNEL_ZH):
         f, a = envelope_spectrum(signal[:, col], FS)
-        noise = np.median(a[(f > 5) & (f <= 600)])
+        noise = np.median(a[(f > 5) & (f <= max_freq)])
         for key, base in freqs_fault.items():
             for k in range(1, harmonics + 1):
                 window = np.abs(f - k * base) <= tolerance
@@ -93,7 +95,8 @@ def envelope_peaks(signal: np.ndarray, bearing_id: str, tolerance: float = 2.0, 
 
 
 def plot_degradation_trends(table: pd.DataFrame, features: Sequence[str], ncols: int = 3, log: bool = False) -> Figure:
-    """各特征随寿命进度变化，每个轴承一条线；灰底标出 20%~55% 训练窗口与 55%~70% 测试窗口。"""
+    """各特征随寿命进度变化，每个轴承一条线；浅蓝底为训练窗口、浅橙底为测试窗口（取自固定轴承划分）。"""
+    scheme = get_split_scheme("fixed_bearing")
     use_chinese_font()
     nrows = int(np.ceil(len(features) / ncols))
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.6 * ncols, 3.2 * nrows), squeeze=False)
@@ -102,8 +105,8 @@ def plot_degradation_trends(table: pd.DataFrame, features: Sequence[str], ncols:
             meta = get_bearing(bearing_id)
             ax.plot(group["life_progress"] * 100, group[feature], lw=1,
                     label=f"{bearing_id}（{FAILURE_LOCATION_ZH[meta.failure_location]}）")
-        ax.axvspan(20, 55, color="tab:blue", alpha=0.06)
-        ax.axvspan(55, 70, color="tab:orange", alpha=0.08)
+        ax.axvspan(*(100 * p for p in scheme.train_progress), color="tab:blue", alpha=0.06)
+        ax.axvspan(*(100 * p for p in scheme.test_progress), color="tab:orange", alpha=0.08)
         if log:
             ax.set_yscale("log")
         ax.set(title=feature, xlabel="寿命进度 (%)")

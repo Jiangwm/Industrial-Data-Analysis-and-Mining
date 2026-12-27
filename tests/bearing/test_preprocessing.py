@@ -133,3 +133,22 @@ def test_preprocessor_with_baselines_removes_bearing_scale(data_root, write_bear
     pivot = out.pivot(index="snapshot_index", columns="bearing_id", values="h_rms").dropna()
     assert np.allclose(pivot["Bearing1_1"], pivot["Bearing1_4"])
     assert normalized.summary()["baseline_normalized"] and not plain.summary()["baseline_normalized"]
+
+
+def test_preprocessor_accepts_baselines_for_unseen_bearing(data_root, write_bearing):
+    write_bearing("Bearing1_1", n_snapshots=123, signal=growing_noise)
+    write_bearing("Bearing1_4", n_snapshots=122, signal=lambda i: tuple(10 * s for s in growing_noise(i)))
+    train = build_snapshot_table(data_root, ["Bearing1_1"], progress=(0.2, 0.55))
+    pre = FeaturePreprocessor(corr_threshold=1.01, pca_variance=None,
+                              baselines=compute_health_baselines(data_root, ["Bearing1_1"])).fit(train)
+    new = build_snapshot_table(data_root, ["Bearing1_4"], progress=(0.2, 0.55))
+
+    with pytest.raises(KeyError, match="Bearing1_4"):
+        pre.transform(new)
+    # 在线诊断时，新轴承的健康基线由它自己的前 10% 快照得到，随 transform 传入
+    new_baselines = compute_health_baselines(data_root, ["Bearing1_4"])
+    assert pre.transform(new, baselines=new_baselines).shape == (len(new), len(pre.output_names))
+    prepared = pre.prepare(new, baselines=new_baselines).set_index("snapshot_index")
+    # 幅值是 Bearing1_1 的 10 倍，但相对各自健康基线的倍数相同：第 30 个快照为 30 / mean(1~12) = 30 / 6.5
+    assert prepared.loc[30, "h_rms"] == pytest.approx(30 / 6.5)
+    assert pre.prepare(train).set_index("snapshot_index").loc[30, "h_rms"] == pytest.approx(30 / 6.5)

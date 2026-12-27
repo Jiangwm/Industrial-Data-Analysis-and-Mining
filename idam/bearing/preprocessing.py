@@ -74,7 +74,7 @@ class FeaturePreprocessor:
        corr_threshold 时才保留，因此冗余特征中保留退化趋势更强的那个；
     3. 标准化；pca_variance 不为 None 时再做 PCA，保留累计解释方差达到该比例的主成分。
 
-    传入 baselines 时，transform 会先按健康基线归一化（见 normalize_by_baseline）。
+    传入 baselines 时，transform 会先按健康基线归一化（见 normalize_by_baseline、prepare）。
     """
 
     def __init__(
@@ -87,11 +87,22 @@ class FeaturePreprocessor:
         self.pca_variance = pca_variance
         self.baselines = baselines
 
-    def _prepare(self, table: pd.DataFrame) -> pd.DataFrame:
-        return table if self.baselines is None else normalize_by_baseline(table, self.baselines)
+    def prepare(self, table: pd.DataFrame, baselines: pd.DataFrame | None = None) -> pd.DataFrame:
+        """返回进入筛选前的特征表：启用健康基线归一化时按基线归一化，否则原样返回。
+
+        baselines 用于补充或覆盖拟合时保存的健康基线，例如在线诊断一个新轴承时传入它自己的基线。
+        """
+        if self.baselines is None:
+            if baselines is not None:
+                raise ValueError("该预处理器未启用健康基线归一化，不应传入 baselines")
+            return table
+        combined = self.baselines if baselines is None else pd.concat(
+            [self.baselines.drop(index=baselines.index, errors="ignore"), baselines]
+        )
+        return normalize_by_baseline(table, combined)
 
     def fit(self, table: pd.DataFrame) -> "FeaturePreprocessor":
-        table = self._prepare(table)
+        table = self.prepare(table)
         columns = feature_columns(table)
         values = table[columns]
         if values.isna().any().any():
@@ -122,11 +133,12 @@ class FeaturePreprocessor:
             self.pca = PCA(n_components=self.pca_variance, svd_solver="full").fit(self.scaler.transform(selected))
         return self
 
-    def transform(self, table: pd.DataFrame) -> np.ndarray:
+    def transform(self, table: pd.DataFrame, baselines: pd.DataFrame | None = None) -> np.ndarray:
+        """快照特征表 → 模型输入矩阵；baselines 的含义见 prepare。"""
         missing = [c for c in self.selected_features if c not in table.columns]
         if missing:
             raise KeyError(f"快照特征表缺少预处理器所需的特征：{', '.join(missing)}")
-        table = self._prepare(table)
+        table = self.prepare(table, baselines)
         x = self.scaler.transform(table[self.selected_features].to_numpy(dtype=np.float64))
         return x if self.pca is None else self.pca.transform(x)
 

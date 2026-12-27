@@ -99,3 +99,8 @@ def fault_frequencies(shaft_freq: float, geometry: BearingGeometry = GEOMETRY) -
         "BPFI": z / 2 * shaft_freq * (1 + ratio),
         "BSF": geometry.pitch_diameter / (2 * geometry.ball_diameter) * shaft_freq * (1 - ratio**2),
     }
+
+
+def bearing_fault_frequencies(bearing_id: str) -> dict[str, float]:
+    """某轴承所属工况下的理论故障特征频率（Hz）。"""
+    return fault_frequencies(CONDITIONS[get_bearing(bearing_id).condition].shaft_freq)

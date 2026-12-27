@@ -37,8 +37,17 @@ def fit_preprocessor(data_root: Path, scheme: SplitScheme, settings: dict) -> tu
     return preprocessor, baselines
 
 
+def output_paths(results_dir: Path, split: str) -> dict[str, Path]:
+    """预处理器、筛选结果 JSON、健康基线 CSV 的路径。"""
+    return {
+        "preprocessor": results_dir / f"preprocessor_{split}.joblib",
+        "summary": results_dir / f"preprocessor_{split}.json",
+        "baselines": results_dir / f"health_baselines_{split}.csv",
+    }
+
+
 def preprocessor_path(results_dir: Path, split: str) -> Path:
-    return results_dir / f"preprocessor_{split}.joblib"
+    return output_paths(results_dir, split)["preprocessor"]
 
 
 def main(argv: list[str] | None = None) -> Path:
@@ -56,12 +65,11 @@ def main(argv: list[str] | None = None) -> Path:
     except (FileNotFoundError, ValueError) as e:
         raise SystemExit(f"错误：{e}") from None
 
-    out_path = preprocessor.save(preprocessor_path(results_dir, scheme.name))
+    paths = output_paths(results_dir, scheme.name)
+    out_path = preprocessor.save(paths["preprocessor"])
     summary = {"split": scheme.name, **preprocessor.summary()}
-    (results_dir / f"preprocessor_{scheme.name}.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    baselines.to_csv(results_dir / f"health_baselines_{scheme.name}.csv")
+    paths["summary"].write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    baselines.to_csv(paths["baselines"])
 
     print(f"划分方案：{scheme.name}，健康基线归一化：{summary['baseline_normalized']}")
     print(f"输入 {summary['n_input_features']} 个特征：去掉常数 {len(summary['dropped_constant'])} 个、"
