@@ -10,7 +10,7 @@ def classification_metrics(y_true: Sequence[int], y_pred: Sequence[int], class_n
     """返回 Accuracy、Macro-F1、混淆矩阵（行为真实类别、列为预测类别）与各类 precision/recall/F1。
 
     Macro-F1 只对测试集中出现过的类别取平均（macro_f1_classes），避免测试集中不存在的类别
-    以 F1 = 0 拉低平均值；例如只有工况 1 数据时测试集里没有内圈失效。
+    以 F1 = 0 拉低平均值。测试集包含全部类别时与常规 Macro-F1 相同。
     """
     labels = list(range(len(class_names)))
     precision, recall, f1, support = precision_recall_fscore_support(

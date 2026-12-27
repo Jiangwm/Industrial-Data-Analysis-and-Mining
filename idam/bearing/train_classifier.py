@@ -28,31 +28,15 @@ import numpy as np
 import pandas as pd
 
 from idam.bearing.classifier import MODELS, FailureLocationClassifier, accuracy_over_progress
-from idam.bearing.fit_preprocessor import fit_preprocessor, output_paths
+from idam.bearing.fit_preprocessor import load_or_fit
 from idam.bearing.metadata import FAILURE_LOCATION_ZH, FAILURE_LOCATIONS, get_bearing
 from idam.bearing.preprocessing import FeaturePreprocessor
-from idam.bearing.splits import SPLIT_SCHEMES, SplitScheme, build_split_table, get_split_scheme
+from idam.bearing.splits import SPLIT_SCHEMES, build_split_table, get_split_scheme
 from idam.config import load_config, project_path
 from idam.evaluation import classification_metrics
 from idam.plotting import plot_confusion_matrix, use_chinese_font
 
 DEFAULT_CONFIG = "configs/bearing.toml"
-
-
-def load_or_fit_preprocessor(config: dict, data_root: Path, results_dir: Path, scheme: SplitScheme) -> FeaturePreprocessor:
-    paths = output_paths(results_dir, scheme.name)
-    if paths["preprocessor"].exists():
-        print(f"加载预处理器 {paths['preprocessor']}")
-        return FeaturePreprocessor.load(paths["preprocessor"])
-    print("未找到预处理器，按 [preprocessor] 配置拟合并保存")
-    preprocessor, baselines = fit_preprocessor(data_root, scheme, config["preprocessor"])
-    paths["summary"].parent.mkdir(parents=True, exist_ok=True)
-    paths["summary"].write_text(
-        json.dumps({"split": scheme.name, **preprocessor.summary()}, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    baselines.to_csv(paths["baselines"])
-    preprocessor.save(paths["preprocessor"])
-    return preprocessor
 
 
 def plot_accuracy_over_progress(curve: pd.DataFrame, title: str) -> Figure:
@@ -70,10 +54,11 @@ def plot_accuracy_over_progress(curve: pd.DataFrame, title: str) -> Figure:
     return fig
 
 
-def train_one(name: str, preprocessor: FeaturePreprocessor, table: pd.DataFrame, cfg: dict, out_dir: Path, split: str) -> dict:
+def train_one(name: str, preprocessor: FeaturePreprocessor, table: pd.DataFrame, classifier_cfg: dict, out_dir: Path) -> dict:
+    """训练一个模型并写出全部结果；out_dir 为 <results_dir>/cls/<划分方案>/<模型>。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     train, test = table[table["subset"] == "train"], table[table["subset"] == "test"]
-    clf = FailureLocationClassifier.create(name, preprocessor, cfg.get(name, {})).fit(train)
+    clf = FailureLocationClassifier.create(name, preprocessor, classifier_cfg.get(name, {})).fit(train)
 
     pred = clf.predict(test)
     predictions = pd.concat(
@@ -95,18 +80,18 @@ def train_one(name: str, preprocessor: FeaturePreprocessor, table: pd.DataFrame,
         most_predicted=("pred_location", lambda s: s.value_counts().idxmax()),
     )
     lo, hi = predictions["life_progress"].min(), predictions["life_progress"].max()
-    width = cfg["accuracy_bin_width"]
+    width = classifier_cfg["accuracy_bin_width"]
     edges = np.round(np.arange(np.floor(lo / width) * width, hi + width, width), 6)
     curve = accuracy_over_progress(predictions, edges)
     curve.to_csv(out_dir / "accuracy_over_progress.csv", index=False)
 
     metrics.update({
         "model": name,
-        "split": split,
+        "split": out_dir.parent.name,
         "n_train": len(train),
         "train_accuracy": float((train_pred.to_numpy() == train["failure_location"].to_numpy()).mean()),
         "per_bearing": per_bearing.reset_index().to_dict(orient="records"),
-        "params": cfg.get(name, {}),
+        "params": classifier_cfg.get(name, {}),
         "preprocessor_outputs": preprocessor.output_names,
     })
     (out_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -150,20 +135,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--model", choices=MODELS, action="append", help="要训练的模型，可重复；默认取配置")
     args = parser.parse_args(argv)
     config = load_config(args.config)
-    cfg = config["classifier"]
-    data_root = project_path(config["data_root"])
+    classifier_cfg = config["classifier"]
     results_dir = project_path(config["results_dir"])
     scheme = get_split_scheme(args.split or config["split"])
 
     try:
-        table = build_split_table(data_root, scheme)
-        preprocessor = load_or_fit_preprocessor(config, data_root, results_dir, scheme)
+        table = build_split_table(project_path(config["data_root"]), scheme)
+        preprocessor = load_or_fit(config, scheme)
     except (FileNotFoundError, ValueError) as e:
         raise SystemExit(f"错误：{e}") from None
 
     split_dir = results_dir / "cls" / scheme.name
-    for name in args.model or cfg["models"]:
-        train_one(name, preprocessor, table, cfg, split_dir / name, scheme.name)
+    for name in args.model or classifier_cfg["models"]:
+        train_one(name, preprocessor, table, classifier_cfg, split_dir / name)
     print(pd.read_csv(write_summary(split_dir)).round(3).to_string(index=False))
 
 

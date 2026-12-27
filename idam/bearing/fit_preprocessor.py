@@ -50,6 +50,29 @@ def preprocessor_path(results_dir: Path, split: str) -> Path:
     return output_paths(results_dir, split)["preprocessor"]
 
 
+def save_outputs(preprocessor: FeaturePreprocessor, baselines: pd.DataFrame, results_dir: Path, split: str) -> dict:
+    """写出预处理器、筛选结果 JSON 与健康基线 CSV，返回筛选结果。"""
+    paths = output_paths(results_dir, split)
+    preprocessor.save(paths["preprocessor"])
+    summary = {"split": split, **preprocessor.summary()}
+    paths["summary"].write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    baselines.to_csv(paths["baselines"])
+    return summary
+
+
+def load_or_fit(config: dict, scheme: SplitScheme) -> FeaturePreprocessor:
+    """读取该划分方案已保存的预处理器；不存在时按 config["preprocessor"] 拟合并保存。供训练脚本调用。"""
+    data_root, results_dir = project_path(config["data_root"]), project_path(config["results_dir"])
+    path = preprocessor_path(results_dir, scheme.name)
+    if path.exists():
+        print(f"加载预处理器 {path}")
+        return FeaturePreprocessor.load(path)
+    print("未找到预处理器，按 [preprocessor] 配置拟合并保存")
+    preprocessor, baselines = fit_preprocessor(data_root, scheme, config["preprocessor"])
+    save_outputs(preprocessor, baselines, results_dir, scheme.name)
+    return preprocessor
+
+
 def main(argv: list[str] | None = None) -> Path:
     parser = argparse.ArgumentParser(description="拟合轴承特征预处理器")
     parser.add_argument("--config", default=DEFAULT_CONFIG, help=f"配置文件（默认 {DEFAULT_CONFIG}）")
@@ -65,11 +88,8 @@ def main(argv: list[str] | None = None) -> Path:
     except (FileNotFoundError, ValueError) as e:
         raise SystemExit(f"错误：{e}") from None
 
-    paths = output_paths(results_dir, scheme.name)
-    out_path = preprocessor.save(paths["preprocessor"])
-    summary = {"split": scheme.name, **preprocessor.summary()}
-    paths["summary"].write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    baselines.to_csv(paths["baselines"])
+    summary = save_outputs(preprocessor, baselines, results_dir, scheme.name)
+    out_path = preprocessor_path(results_dir, scheme.name)
 
     print(f"划分方案：{scheme.name}，健康基线归一化：{summary['baseline_normalized']}")
     print(f"输入 {summary['n_input_features']} 个特征：去掉常数 {len(summary['dropped_constant'])} 个、"

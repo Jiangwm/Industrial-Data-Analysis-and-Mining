@@ -19,14 +19,15 @@ from idam.bearing.preprocessing import FeaturePreprocessor
 
 
 def _random_forest(params: dict) -> ClassifierMixin:
-    defaults = {"n_estimators": 300, "class_weight": "balanced", "n_jobs": -1}
-    return RandomForestClassifier(**(defaults | params))
+    # 超参数取自 configs/bearing.toml 的 [classifier.random_forest]，这里只固定不需要调的部分
+    return RandomForestClassifier(**({"class_weight": "balanced", "n_jobs": -1} | params))
 
 
 def _svm(params: dict) -> ClassifierMixin:
-    # 概率由 Platt 缩放（sigmoid 校准）得到，作为置信度；scikit-learn 1.9 起不再推荐 SVC(probability=True)
-    defaults = {"kernel": "rbf", "C": 1.0, "gamma": "scale", "class_weight": "balanced"}
-    return CalibratedClassifierCV(SVC(**(defaults | params)), method="sigmoid", ensemble=False)
+    # 超参数取自 [classifier.svm]。概率由 Platt 缩放（sigmoid 校准）得到，作为置信度；
+    # scikit-learn 1.9 起不再推荐 SVC(probability=True)
+    svc = SVC(**({"kernel": "rbf", "class_weight": "balanced"} | params))
+    return CalibratedClassifierCV(svc, method="sigmoid", ensemble=False)
 
 
 _BUILDERS: dict[str, Callable[[dict], ClassifierMixin]] = {"random_forest": _random_forest, "svm": _svm}
@@ -84,17 +85,17 @@ class FailureLocationClassifier:
 
 
 def accuracy_over_progress(predictions: pd.DataFrame, edges: Sequence[float]) -> pd.DataFrame:
-    """按寿命进度分箱 (edges[i], edges[i+1]] 统计准确率。
+    """按寿命进度分箱统计准确率；第一箱包含左端点，即 [edges[0], edges[1]]，其余为 (edges[i], edges[i+1]]。
 
     predictions 需含 bearing_id、life_progress、correct（bool）列。返回每箱一行：
     progress_lo、progress_hi、n（快照数）、accuracy（全部测试轴承），以及每个轴承一列的准确率（无快照时为 NaN）。
     """
-    bins = pd.cut(predictions["life_progress"], bins=list(edges), right=True)
+    bins = pd.cut(predictions["life_progress"], bins=list(edges), right=True, include_lowest=True)
     overall = predictions.groupby(bins, observed=False)["correct"].agg(["size", "mean"])
     per_bearing = predictions.groupby([bins, "bearing_id"], observed=False)["correct"].mean().unstack()
     curve = pd.DataFrame({
-        "progress_lo": [iv.left for iv in overall.index],
-        "progress_hi": [iv.right for iv in overall.index],
+        "progress_lo": list(edges[:-1]),
+        "progress_hi": list(edges[1:]),
         "n": overall["size"].to_numpy(),
         "accuracy": overall["mean"].to_numpy(),
     })
