@@ -6,3 +6,10 @@ results_dir = "results/bearing"
 # - "within_bearing_time"：只有工况 1 数据时的临时方案，同轴承内训练 20%~55%、测试 55%~70%
 # - "fixed_bearing"：ADR-0001 的固定轴承划分，补齐工况 2、3 数据后改用此项
 split = "within_bearing_time"
+
+# 特征预处理器（idam.bearing.fit_preprocessor），只在训练快照上拟合
+[preprocessor]
+baseline_normalize = true   # 先除以各轴承的健康基线（前 10% 快照特征均值），消除不同轴承、工况间的量级差异
+corr_threshold = 0.95       # 两特征 |Pearson 相关| 不低于此值时只保留退化趋势更强的一个
+pca = true                  # 相关筛选后是否再做 PCA
+pca_variance = 0.95         # PCA 保留的累计解释方差比例

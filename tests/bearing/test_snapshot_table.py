@@ -2,7 +2,7 @@
 
 import pytest
 
-from idam.bearing.dataset import build_snapshot_table
+from idam.bearing.dataset import build_snapshot_table, load_snapshot
 
 
 def test_snapshots_are_ordered_by_integer_file_name(data_root, write_bearing):
@@ -85,3 +85,14 @@ def test_incomplete_bearing_directory_is_reported(data_root, write_bearing):
 def test_unknown_bearing_id_is_reported(data_root):
     with pytest.raises(KeyError, match="Bearing9_9"):
         build_snapshot_table(data_root, ["Bearing9_9"], progress=(0.2, 0.55))
+
+
+def test_load_snapshot_returns_raw_two_channel_signal(data_root, write_bearing):
+    write_bearing("Bearing1_5")
+
+    signal = load_snapshot(data_root, "Bearing1_5", 10)
+
+    assert signal.shape == (256, 2)
+    assert (signal[:, 0] == 10).all() and (signal[:, 1] == -10).all()
+    with pytest.raises(ValueError, match="1 ~ 52"):
+        load_snapshot(data_root, "Bearing1_5", 53)

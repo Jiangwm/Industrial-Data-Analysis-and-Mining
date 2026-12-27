@@ -43,6 +43,15 @@ def _load_snapshot(path: Path) -> np.ndarray:
     return pd.read_csv(path).to_numpy(dtype=np.float64)
 
 
+def load_snapshot(data_root: str | Path, bearing_id: str, snapshot_index: int) -> np.ndarray:
+    """读取一个快照的原始信号，返回形状 (点数, 2) 的数组，两列依次为水平、竖直通道。"""
+    bearing = get_bearing(bearing_id)
+    if not 1 <= snapshot_index <= bearing.lifetime_min:
+        raise ValueError(f"{bearing_id} 的快照序号应在 1 ~ {bearing.lifetime_min} 之间，实际为 {snapshot_index}")
+    paths = _snapshot_paths(Path(data_root), bearing)
+    return _load_snapshot(paths[snapshot_index])
+
+
 def _indices_in_progress(lifetime: int, progress: tuple[float, float]) -> range:
     """寿命进度区间 (lo, hi] 内的快照序号。第 i 个快照的寿命进度为 i / lifetime。
 

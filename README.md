@@ -41,6 +41,9 @@ conda run -n agents python -m pytest
 # 导出轴承快照特征表到 results/bearing/snapshot_features_<划分方案>.csv
 conda run -n agents python -m idam.bearing.export_features
 
+# 拟合轴承特征预处理器（健康基线归一化 + 相关筛选 + PCA），写入 results/bearing/preprocessor_<划分方案>.joblib
+conda run -n agents python -m idam.bearing.fit_preprocessor
+
 # 导出 NEU 共用划分表到 results/neu/split.csv
 conda run -n agents python -m idam.neu.export_split
 
@@ -49,7 +52,7 @@ conda run -n agents python -m idam.neu.train_classifier
 conda run -n agents python -m idam.neu.train_classifier --model resnet18 --epochs 5   # 只跑一个模型
 ```
 
-- NEU 数据探索见 `notebooks/neu_eda.ipynb`，图片同时保存到 `docs/report/figures/neu/`。
+- 轴承数据探索与特征筛选见 `notebooks/bearing_eda.ipynb`（先运行 `fit_preprocessor`），NEU 数据探索见 `notebooks/neu_eda.ipynb`，图片同时保存到 `docs/report/figures/`。
 - 划分方案在 `configs/bearing.toml` 的 `split` 中设置：只有工况 1 数据时用 `within_bearing_time`（同轴承内训练 20%~55%、测试 55%~70%）；补齐工况 2、3 后改为 `fixed_bearing`（ADR-0001 固定轴承划分）。也可用 `--split` 临时覆盖。
 - 若 `conda run` 在打印中文输出时报 `UnicodeEncodeError: 'gbk'`，加上 `--no-capture-output`，如 `conda run --no-capture-output -n agents python -m pytest`。
 
