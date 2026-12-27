@@ -51,6 +51,7 @@ def _point_metrics(part: pd.DataFrame) -> dict:
         "n": int(len(err)),
         "rmse": float(np.sqrt(np.mean(err**2))),
         "mae": float(np.mean(np.abs(err))),
+        "bias": float(np.mean(err)),  # 平均（预测 − 真实）：正为整体滞后，负为整体提前
         "phm_score": phm_score(true, pred),
     }
     if {"rul_lower_min", "rul_upper_min"} <= set(part.columns):
@@ -60,7 +61,7 @@ def _point_metrics(part: pd.DataFrame) -> dict:
 
 
 def rul_metrics(predictions: pd.DataFrame, intervals: Sequence[Sequence[float]]) -> dict:
-    """在每个寿命进度区间 (lo, hi] 上计算 RMSE、MAE（分钟）与 PHM Score，并给出分轴承的同样指标。
+    """在每个寿命进度区间 (lo, hi] 上计算 RMSE、MAE、平均偏差 bias（分钟）与 PHM Score，并给出分轴承的同样指标。
 
     predictions 需含 bearing_id、life_progress、rul_min（真实）、rul_pred_min（预测）；
     另含 rul_lower_min、rul_upper_min 时，加算真实值落在预测区间内的比例 interval_coverage。

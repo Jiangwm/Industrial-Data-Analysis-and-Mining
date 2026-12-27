@@ -64,6 +64,12 @@ class Fold:
     def model_file(self) -> str:
         return _model_file(self.held_out)
 
+    def train_rows(self, table: pd.DataFrame) -> pd.DataFrame:
+        return table[table["bearing_id"].isin(self.train_bearings)]
+
+    def test_rows(self, table: pd.DataFrame) -> pd.DataFrame:
+        return table[table["bearing_id"].isin(self.test_bearings)]
+
 
 def plan_folds(scheme: SplitScheme, train_progress: Sequence[float], test_progress: Sequence[float]) -> list[Fold]:
     """训练与测试窗口 (lo, hi] 不重叠，或训练、测试轴承不相交时，只训练一个模型；否则按轴承留一，
@@ -81,9 +87,22 @@ def plan_folds(scheme: SplitScheme, train_progress: Sequence[float], test_progre
 
 
 def predictor_path(model_dir: Path, bearing_id: str) -> Path:
-    """诊断 bearing_id 时应加载的模型：按轴承留一训练时为留出它的那一折，否则为 model.joblib。"""
-    fold_file = model_dir / _model_file(bearing_id)
-    return fold_file if fold_file.exists() else model_dir / SINGLE_MODEL_FILE
+    """诊断 bearing_id 时应加载的模型：按轴承留一训练时为留出它的那一折，否则为 model.joblib。
+
+    Raises:
+        FileNotFoundError: 两者都不存在，例如按轴承留一训练后诊断一个不在任何一折中的轴承。
+    """
+    for path in (model_dir / _model_file(bearing_id), model_dir / SINGLE_MODEL_FILE):
+        if path.exists():
+            return path
+    raise FileNotFoundError(f"{model_dir} 中没有可用于 {bearing_id} 的剩余寿命模型（{_model_file(bearing_id)} 或 {SINGLE_MODEL_FILE}）")
+
+
+def _remove_stale_models(out_dir: Path, keep: set[str]) -> None:
+    """删除上次以另一种训练方式留下的模型，避免 predictor_path 找到它们。"""
+    for path in [out_dir / SINGLE_MODEL_FILE, *out_dir.glob("model_Bearing*.joblib")]:
+        if path.exists() and path.name not in keep:
+            path.unlink()
 
 
 def plot_rul_curves(predictions: pd.DataFrame, intervals: list[list[float]], quantiles: Sequence[float], title: str) -> Figure:
@@ -130,16 +149,13 @@ def train_one(
 ) -> dict:
     """按各折训练一个模型并写出全部结果，out_dir 为 <results_dir>/rul/<划分方案>/<模型>。"""
     out_dir.mkdir(parents=True, exist_ok=True)
-    for stale in out_dir.glob("model*.joblib"):  # 换了训练方式后，旧的单模型或分折模型不能再被 predictor_path 找到
-        stale.unlink()
     intervals = rul_cfg["eval_intervals"]
     quantiles = rul_cfg.get("quantiles", DEFAULT_QUANTILES)
     params = rul_cfg.get(name, {})
 
     parts, fold_info = [], []
     for fold, preprocessor in folds:
-        fold_train = train[train["bearing_id"].isin(fold.train_bearings)]
-        fold_test = test[test["bearing_id"].isin(fold.test_bearings)]
+        fold_train, fold_test = fold.train_rows(train), fold.test_rows(test)
         predictor = RulPredictor.create(name, preprocessor, params, quantiles).fit(fold_train)
         predictor.save(out_dir / fold.model_file)
         parts.append(pd.concat([fold_test[ID_COLUMNS], predictor.predict(fold_test)], axis=1))
@@ -152,10 +168,11 @@ def train_one(
             "train_rmse_norm": _rmse(predictor.predict(fold_train)["rul_norm_pred"], fold_train["rul_norm"]),
             "preprocessor_outputs": preprocessor.output_names,
         })
+    _remove_stale_models(out_dir, keep={fold.model_file for fold, _ in folds})
     predictions = pd.concat(parts)
     predictions.to_csv(out_dir / "predictions.csv", index=False)
 
-    leave_one_out = folds[0][0].held_out is not None
+    leave_one_out = any(fold.held_out for fold, _ in folds)
     metrics = {
         "model": name,
         "split": out_dir.parent.name,
@@ -188,7 +205,10 @@ def write_summary(split_dir: Path) -> Path:
     for path in sorted(split_dir.glob("*/metrics.json")):
         m = json.loads(path.read_text(encoding="utf-8"))
         for label, entry in m["intervals"].items():
-            rows.append({"model": m["model"], "interval": label} | {k: v for k, v in entry.items() if k != "per_bearing"})
+            rows.append(
+                {"model": m["model"], "evaluation": m["evaluation"], "train_progress": interval_label(m["train_progress"]),
+                 "interval": label} | {k: v for k, v in entry.items() if k != "per_bearing"}
+            )
     out = split_dir / "summary.csv"
     pd.DataFrame(rows).to_csv(out, index=False)
     return out
@@ -225,13 +245,10 @@ def main(argv: list[str] | None = None) -> None:
           f"评估区间 {', '.join(interval_label(i) for i in intervals)}")
     train, test = table[table["subset"] == "train"], table[table["subset"] == "test"]
     # 每折的预处理器只在该折训练快照上拟合，各模型共用
-    fitted = [
-        (fold, new_preprocessor(config["preprocessor"], baselines).fit(train[train["bearing_id"].isin(fold.train_bearings)]))
-        for fold in folds
-    ]
+    fold_preprocessors = [(fold, new_preprocessor(config["preprocessor"], baselines).fit(fold.train_rows(train))) for fold in folds]
     split_dir = project_path(args.results_dir or config["results_dir"]) / "rul" / scheme.name
     for name in args.model or rul_cfg["models"]:
-        train_one(name, fitted, train, test, rul_cfg, split_dir / name)
+        train_one(name, fold_preprocessors, train, test, rul_cfg, split_dir / name)
     print(pd.read_csv(write_summary(split_dir)).round(3).to_string(index=False))
 
 

@@ -5,7 +5,7 @@
     conda run -n agents python -m idam.bearing.fit_preprocessor --split fixed_bearing
 
 设置读自 configs/bearing.toml 的 split 与 [preprocessor]。输出到 <results_dir>/：
-    preprocessor_<split>.joblib       FeaturePreprocessor，训练脚本用 FeaturePreprocessor.load 加载
+    preprocessor_<split>.joblib       FeaturePreprocessor，分类训练脚本用 load_or_fit 加载（剩余寿命训练按自己的训练窗口重新拟合）
     preprocessor_<split>.json         筛选结果：保留/去掉的特征、退化趋势相关系数、PCA 解释方差
     health_baselines_<split>.csv      划分方案中全部轴承的健康基线
 """
