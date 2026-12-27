@@ -7,14 +7,20 @@ from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precisio
 
 
 def classification_metrics(y_true: Sequence[int], y_pred: Sequence[int], class_names: Sequence[str]) -> dict:
-    """返回 Accuracy、Macro-F1、混淆矩阵（行为真实类别、列为预测类别）与各类 precision/recall/F1。"""
+    """返回 Accuracy、Macro-F1、混淆矩阵（行为真实类别、列为预测类别）与各类 precision/recall/F1。
+
+    Macro-F1 只对测试集中出现过的类别取平均（macro_f1_classes），避免测试集中不存在的类别
+    以 F1 = 0 拉低平均值；例如只有工况 1 数据时测试集里没有内圈失效。
+    """
     labels = list(range(len(class_names)))
     precision, recall, f1, support = precision_recall_fscore_support(
         y_true, y_pred, labels=labels, zero_division=0
     )
+    present = sorted(set(int(y) for y in y_true))
     return {
         "accuracy": float(accuracy_score(y_true, y_pred)),
-        "macro_f1": float(f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0)),
+        "macro_f1": float(f1_score(y_true, y_pred, labels=present, average="macro", zero_division=0)),
+        "macro_f1_classes": [class_names[i] for i in present],
         "n_samples": int(len(y_true)),
         "class_names": list(class_names),
         "confusion_matrix": confusion_matrix(y_true, y_pred, labels=labels).tolist(),

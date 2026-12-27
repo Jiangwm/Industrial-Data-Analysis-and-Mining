@@ -44,6 +44,9 @@ conda run -n agents python -m idam.bearing.export_features
 # 拟合轴承特征预处理器（健康基线归一化 + 相关筛选 + PCA），写入 results/bearing/preprocessor_<划分方案>.joblib
 conda run -n agents python -m idam.bearing.fit_preprocessor
 
+# 训练随机森林 / SVM 失效部位分类基线，结果写入 results/bearing/cls/<划分方案>/
+conda run -n agents python -m idam.bearing.train_classifier
+
 # 导出 NEU 共用划分表到 results/neu/split.csv
 conda run -n agents python -m idam.neu.export_split
 

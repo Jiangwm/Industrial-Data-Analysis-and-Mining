@@ -13,3 +13,18 @@ baseline_normalize = true   # 先除以各轴承的健康基线（前 10% 快照
 corr_threshold = 0.95       # 两特征 |Pearson 相关| 不低于此值时只保留退化趋势更强的一个
 pca = true                  # 相关筛选后是否再做 PCA
 pca_variance = 0.95         # PCA 保留的累计解释方差比例
+
+# 失效部位分类基线（idam.bearing.train_classifier）：训练快照为划分方案的 train 子集，测试为 test 子集
+[classifier]
+models = ["random_forest", "svm"]
+accuracy_bin_width = 0.025  # 准确率随寿命进度变化曲线的分箱宽度
+
+[classifier.random_forest]   # 未列出的参数用 idam.bearing.classifier 中的默认值（class_weight = "balanced"）
+n_estimators = 300
+min_samples_leaf = 2
+random_state = 42
+
+[classifier.svm]             # RBF 核，class_weight = "balanced"，概率由 sigmoid 校准得到
+C = 1.0
+gamma = "scale"
+random_state = 42
