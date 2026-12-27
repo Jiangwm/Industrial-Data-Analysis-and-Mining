@@ -5,3 +5,5 @@
 /.pytest_tmp/
 /results/
 __pycache__/
+# 大模型 key 等本地配置（模板见 .env.example）
+.env

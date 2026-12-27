@@ -37,6 +37,7 @@ langgraph
 chromadb
 sentence-transformers
 streamlit
+plotly   # 诊断页的异常分数曲线
 gradio
 python-dotenv
 sqlalchemy

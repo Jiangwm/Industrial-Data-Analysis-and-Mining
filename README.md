@@ -14,9 +14,13 @@ Industrial-Data-Analysis-and-Mining/
 ├── requirements.txt           # Python 依赖环境
 ├── pyproject.toml             # 项目包 idam 与 pytest 配置
 ├── idam/                      # 项目源码包（可复用逻辑）
+│   ├── llm.py                 # 两个智能体共用的大模型配置（读 .env / 环境变量）
+│   ├── agents/                # 诊断智能体：工具、诊断报告生成与渲染、验收脚本
 │   ├── bearing/               # XJTU-SY：元数据、快照特征表、划分方案、包络谱、导出命令
 │   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练与对照实验命令、探索绘图、YOLO 转换与检测器
 ├── configs/                   # 配置文件（bearing.toml、neu.toml：数据目录、划分方案、训练超参数）
+├── app/                       # Streamlit 多页应用：Home.py 首页，pages/1_诊断.py 诊断页
+├── .env.example               # 大模型配置模板（复制为 .env 后填写 key；.env 不纳入 Git）
 ├── notebooks/                 # 探索分析 notebook（只调用 idam 中的函数）
 ├── tests/                     # pytest 测试，测试数据在临时目录中生成
 ├── results/                   # 特征表、模型、指标与图表输出（已在 .gitignore 中忽略）
@@ -95,6 +99,36 @@ conda run -n agents python -m idam.neu.train_detector --eval-only             # 
 - 轴承数据探索与特征筛选见 `notebooks/bearing_eda.ipynb`（先运行 `fit_preprocessor`），NEU 数据探索见 `notebooks/neu_eda.ipynb`，图片同时保存到 `docs/report/figures/`。
 - 划分方案在 `configs/bearing.toml` 的 `split` 中设置：只有工况 1 数据时用 `within_bearing_time`（同轴承内训练 20%~55%、测试 55%~70%）；补齐工况 2、3 后改为 `fixed_bearing`（ADR-0001 固定轴承划分）。也可用 `--split` 临时覆盖。
 - 若 `conda run` 在打印中文输出时报 `UnicodeEncodeError: 'gbk'`，加上 `--no-capture-output`，如 `conda run --no-capture-output -n agents python -m pytest`。
+
+### 智能体应用（Streamlit）
+
+两个智能体共用 `idam/llm.py` 中的大模型配置：接口地址、模型名与 key 都从环境变量或项目根目录的 `.env` 读取（已有的同名环境变量优先），代码中不写死。首次使用时复制模板并填写 key：
+
+```powershell
+Copy-Item .env.example .env   # 在 .env 中填写 IDAM_LLM_API_KEY；留空时使用环境变量 DEEPSEEK_API_KEY
+```
+
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `IDAM_LLM_BASE_URL` | `https://api.deepseek.com` | OpenAI 兼容接口地址；切换供应商时只改它和模型名 |
+| `IDAM_LLM_MODEL` | `deepseek-chat` | 模型名 |
+| `IDAM_LLM_API_KEY` | （空） | API key；未设置或为空时使用 `DEEPSEEK_API_KEY` |
+| `IDAM_LLM_TEMPERATURE`、`IDAM_LLM_TIMEOUT` | `0.2`、`60` | 可选：采样温度、单次请求超时（秒） |
+
+`.env` 已在 `.gitignore` 中，不要把 key 写进其他文件。在项目根目录用 agents 环境的 python 启动应用，浏览器打开 http://localhost:8501：
+
+```powershell
+conda activate agents
+python -m streamlit run app/Home.py
+# 不激活环境时：conda run --no-capture-output -n agents python -m streamlit run app/Home.py
+# 或直接调用环境中的 python：C:\Users\<用户名>\.conda\envs\agents\python.exe -m streamlit run app/Home.py
+
+# 诊断智能体验收：按 docs/acceptance/diagnosis_agent.md 用真实大模型提问（约 12 次调用），对话记录写入 results/agents/diagnosis_acceptance.md
+python -m idam.agents.diagnosis_acceptance
+```
+
+- 首页 `app/Home.py` 显示大模型配置状态。诊断页 `app/pages/1_诊断.py`：选择测试轴承，按步、拖动或自动播放回放快照，查看异常分数曲线与最新诊断报告，并向诊断智能体提问。质检页由工单 #15 补充（`app/pages/` 下按文件名前缀的数字排序）。
+- 诊断页需要诊断服务的模型（上面“诊断服务”的 `fit` 及其前置训练）。没有 key 时回放、曲线和诊断报告的数据部分照常可用，报告文字由模板生成，对话区禁用并给出提示。
 
 ---
 
