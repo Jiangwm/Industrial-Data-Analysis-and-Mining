@@ -28,12 +28,11 @@ from matplotlib.figure import Figure
 import numpy as np
 import pandas as pd
 
-from idam.bearing.dataset import build_snapshot_table, check_bearing_data
 from idam.bearing.fit_preprocessor import load_or_fit
 from idam.bearing.metadata import FAILURE_LOCATION_ZH, get_bearing
 from idam.bearing.preprocessing import FeaturePreprocessor
-from idam.bearing.rul import MODELS, RulPredictor, interval_label, rul_metrics
-from idam.bearing.splits import SPLIT_SCHEMES, SplitScheme, get_split_scheme
+from idam.bearing.rul import DEFAULT_QUANTILES, MODELS, RulPredictor, interval_label, rul_metrics
+from idam.bearing.splits import SPLIT_SCHEMES, SplitScheme, build_split_table, get_split_scheme
 from idam.config import load_config, project_path
 from idam.plotting import use_chinese_font
 
@@ -51,15 +50,6 @@ def evaluation_progress(scheme: SplitScheme, intervals: list[list[float]]) -> tu
         )
     return lo, hi
 
-
-def build_tables(data_root: Path, scheme: SplitScheme, progress: tuple[float, float]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(训练快照特征表, 测试快照特征表)。"""
-    check_bearing_data(data_root, dict.fromkeys(scheme.train_bearings + scheme.test_bearings))
-    train = build_snapshot_table(
-        data_root, scheme.train_bearings, scheme.train_progress, max_snapshots=scheme.train_max_snapshots
-    )
-    test = build_snapshot_table(data_root, scheme.test_bearings, progress)
-    return train, test
 
 
 def plot_rul_curves(predictions: pd.DataFrame, intervals: list[list[float]], quantiles: list[float], title: str) -> Figure:
@@ -102,7 +92,7 @@ def train_one(
 ) -> dict:
     """训练一个模型并写出全部结果，out_dir 为 <results_dir>/rul/<划分方案>/<模型>。"""
     out_dir.mkdir(parents=True, exist_ok=True)
-    intervals, quantiles = rul_cfg["eval_intervals"], rul_cfg["quantiles"]
+    intervals, quantiles = rul_cfg["eval_intervals"], rul_cfg.get("quantiles", DEFAULT_QUANTILES)
     params = rul_cfg.get(name, {})
     predictor = RulPredictor.create(name, preprocessor, params, quantiles).fit(train)
 
@@ -161,7 +151,7 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         progress = evaluation_progress(scheme, rul_cfg["eval_intervals"])
-        train, test = build_tables(project_path(config["data_root"]), scheme, progress)
+        table = build_split_table(project_path(config["data_root"]), scheme, test_progress=progress)
         preprocessor = load_or_fit(config, scheme)
     except (FileNotFoundError, ValueError) as e:
         raise SystemExit(f"错误：{e}") from None
@@ -169,6 +159,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"划分方案：{scheme.name}，测试寿命进度 {interval_label(progress)}，"
           f"评估区间 {', '.join(interval_label(i) for i in rul_cfg['eval_intervals'])}")
     split_dir = project_path(config["results_dir"]) / "rul" / scheme.name
+    train, test = table[table["subset"] == "train"], table[table["subset"] == "test"]
     for name in args.model or rul_cfg["models"]:
         train_one(name, preprocessor, train, test, rul_cfg, split_dir / name)
     print(pd.read_csv(write_summary(split_dir)).round(3).to_string(index=False))

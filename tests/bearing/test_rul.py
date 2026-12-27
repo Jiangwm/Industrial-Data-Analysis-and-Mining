@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from idam.bearing.preprocessing import FeaturePreprocessor
-from idam.bearing.rul import MODELS, Y_MAX, RulPredictor, phm_score, rul_metrics, rul_minutes
+from idam.bearing.rul import MODELS, RUL_NORM_MAX, RulPredictor, phm_score, rul_metrics, rul_minutes
 
 # ---------- 换算：ŷ/(1−ŷ)·Pₜ ----------
 
@@ -20,7 +20,7 @@ def test_rul_minutes_clips_prediction_to_0_and_0_99():
     got = rul_minutes(np.array([-0.2, 0.0, 1.0, 1.7]), np.array([10, 10, 10, 10]))
     assert got[0] == 0 and got[1] == 0
     # ŷ ≥ 1 会让分母为 0，截断到 0.99 后为 0.99/0.01·Pₜ
-    assert Y_MAX == 0.99
+    assert RUL_NORM_MAX == 0.99
     assert got[2] == pytest.approx(99 * 10) and got[3] == pytest.approx(99 * 10)
 
 
@@ -132,6 +132,22 @@ def test_saved_predictor_reloads_with_identical_predictions(fitted, tmp_path):
 
     pd.testing.assert_frame_equal(loaded.predict(test), fitted.predict(test))
     assert loaded.model_name == fitted.model_name
+
+
+def test_predict_new_bearing_with_its_own_health_baseline():
+    train = synthetic_table((0.2, 0.55))
+    # 训练轴承的健康基线都取 1，归一化后特征不变
+    ones = pd.DataFrame(1.0, index=["Bearing1_1", "Bearing1_2"], columns=["h_rms", "v_rms"])
+    pre = FeaturePreprocessor(corr_threshold=0.95, pca_variance=None, baselines=ones).fit(train)
+    predictor = RulPredictor.create("random_forest", pre, {"n_estimators": 60, "random_state": 0}).fit(train)
+    # 新轴承 Bearing1_3：信号与健康基线都是 Bearing1_1 的 2 倍，相对基线的变化相同
+    known = synthetic_table((0.5, 0.55), n=5, seed=1).query("bearing_id == 'Bearing1_1'")
+    new = known.assign(bearing_id="Bearing1_3", h_rms=known["h_rms"] * 2, v_rms=known["v_rms"] * 2)
+
+    with pytest.raises(KeyError, match="Bearing1_3"):
+        predictor.predict(new)
+    pred = predictor.predict(new, baselines=pd.DataFrame(2.0, index=["Bearing1_3"], columns=["h_rms", "v_rms"]))
+    pd.testing.assert_frame_equal(pred, predictor.predict(known))
 
 
 def test_create_rejects_unknown_model():
