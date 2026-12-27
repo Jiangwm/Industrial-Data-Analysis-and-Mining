@@ -40,22 +40,31 @@ from idam.training import Logger, fit, resolve_device, run_epoch, set_seed
 DEFAULT_CONFIG = "configs/neu.toml"
 
 
-def train_one(name: str, split: pd.DataFrame, cfg: dict, out_dir: Path, device: torch.device) -> dict:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    log = Logger(out_dir / "train.log")
-    set_seed(cfg["seed"])
-    amp = bool(cfg["amp"]) and device.type == "cuda"
+def make_datasets(split: pd.DataFrame) -> dict[str, NeuClsDataset]:
+    """划分表 → {子集: 数据集}，图片读入内存；只有 train 子集做增强。"""
+    return {s: NeuClsDataset(split[split["subset"] == s], train=(s == "train")) for s in SUBSETS}
 
-    subsets = {s: split[split["subset"] == s] for s in SUBSETS}
-    datasets = {s: NeuClsDataset(rows, train=(s == "train")) for s, rows in subsets.items()}
+
+def make_loaders(datasets: dict[str, NeuClsDataset], cfg: dict, device: torch.device) -> dict[str, DataLoader]:
+    """train 按 cfg["seed"] 打乱，val、test 按划分表顺序。"""
     generator = torch.Generator().manual_seed(cfg["seed"])
-    loaders = {
+    return {
         s: DataLoader(
             ds, batch_size=cfg["batch_size"], shuffle=(s == "train"), generator=generator if s == "train" else None,
             num_workers=cfg["num_workers"], pin_memory=device.type == "cuda",
         )
         for s, ds in datasets.items()
     }
+
+
+def train_one(name: str, split: pd.DataFrame, cfg: dict, out_dir: Path, device: torch.device) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log = Logger(out_dir / "train.log")
+    set_seed(cfg["seed"])
+    amp = bool(cfg["amp"]) and device.type == "cuda"
+
+    datasets = make_datasets(split)
+    loaders = make_loaders(datasets, cfg, device)
 
     model = build_classifier(name, len(CLASS_NAMES)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
@@ -76,7 +85,8 @@ def train_one(name: str, split: pd.DataFrame, cfg: dict, out_dir: Path, device: 
 
     checkpoint = torch.load(out_dir / "best.pt", map_location=device)
     model.load_state_dict(checkpoint["state_dict"])
-    test_loss, _, labels, preds = run_epoch(model, loaders["test"], criterion, device, amp=amp)
+    test = run_epoch(model, loaders["test"], criterion, device, amp=amp)
+    test_loss, labels, preds = test.loss, test.labels, test.preds
 
     metrics = classification_metrics(labels, preds, CLASS_NAMES)
     metrics.update({

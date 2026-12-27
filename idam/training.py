@@ -1,11 +1,11 @@
-"""PyTorch 训练的公共部分：训练设备检查、随机种子与确定性设置、训练日志、交叉熵的类别权重、AdamW 与余弦退火、
-一个 epoch 的训练 / 评估循环（支持混合精度）、按验证集选最优 epoch 的训练循环。
+"""PyTorch 训练的公共部分：训练设备检查、随机种子与确定性设置、训练日志、交叉熵的类别权重、Focal Loss、
+AdamW 与余弦退火、一个 epoch 的训练 / 评估循环（支持混合精度）、按验证集选最优 epoch 的训练循环。
 
-NEU 分类（idam.neu.train_classifier）与轴承 1D-CNN、RNN / LSTM（idam.bearing.train_cnn、train_rnn、
-train_rul_lstm）共用。
+NEU 分类与对照实验（idam.neu.train_classifier、ablation）与轴承 1D-CNN、RNN / LSTM（idam.bearing.train_cnn、
+train_rnn、train_rul_lstm）共用。
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 CLASS_WEIGHTS = ("balanced", "none")  # [cnn]、[rnn] class_weight 的可选值
 
@@ -74,6 +75,31 @@ def cross_entropy(weights: np.ndarray | None, device: torch.device) -> nn.CrossE
     return nn.CrossEntropyLoss(weight=None if weights is None else torch.tensor(weights, dtype=torch.float32, device=device))
 
 
+class FocalLoss(nn.Module):
+    """多分类 Focal Loss（Lin et al., 2017）：FL = −α_y · (1 − p_y)^γ · log p_y，对样本取平均。
+
+    p_y 为真实类别的 softmax 概率。(1 − p_y)^γ 压低已分对、置信度高的样本的损失，γ 越大压得越多；
+    γ = 0 且不给 alpha 时等于交叉熵。alpha 为各类别的权重（长度为类别数），不给时都为 1。
+    给 alpha 时按样本数取平均，而 nn.CrossEntropyLoss(weight=...) 除以权重之和，两者不同。
+    在 float32 下计算，混合精度训练时不受 float16 精度影响。
+    """
+
+    def __init__(self, gamma: float = 2.0, alpha: Sequence[float] | None = None):
+        super().__init__()
+        if gamma < 0:
+            raise ValueError(f"Focal Loss 的 gamma 应 ≥ 0，实际为 {gamma}")
+        self.gamma = float(gamma)
+        self.register_buffer("alpha", None if alpha is None else torch.as_tensor(alpha, dtype=torch.float32))
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        log_p = F.log_softmax(logits.float(), dim=1).gather(1, targets.unsqueeze(1)).squeeze(1)
+        modulating = (1 - log_p.exp()).clamp(min=0) ** self.gamma
+        loss = -modulating * log_p
+        if self.alpha is not None:
+            loss = self.alpha[targets] * loss
+        return loss.mean()
+
+
 def adamw_cosine(network: nn.Module, cfg: dict):
     """AdamW（cfg 的 lr、weight_decay）与在 cfg["epochs"] 个 epoch 内余弦退火到 0 的学习率，返回 (optimizer, scheduler)。"""
     optimizer = torch.optim.AdamW(network.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
@@ -95,11 +121,20 @@ class Logger:
         self.file.close()
 
 
-def run_epoch(model, loader, criterion, device, optimizer=None, scaler=None, amp=False):
-    """训练（传入 optimizer）或评估一个 epoch，返回 (平均损失, 准确率, 真实标签, 预测标签)。"""
+@dataclass
+class EpochResult:
+    loss: float  # criterion 的样本平均
+    accuracy: float
+    nll: float  # 交叉熵（负对数似然）的样本平均：不加类别权重、不做 label smoothing，可在不同损失函数之间比较
+    labels: list[int]
+    preds: list[int]
+
+
+def run_epoch(model, loader, criterion, device, optimizer=None, scaler=None, amp=False) -> EpochResult:
+    """训练（传入 optimizer）或评估一个 epoch。"""
     training = optimizer is not None
     model.train(training)
-    total_loss, labels, preds = 0.0, [], []
+    total_loss, total_nll, labels, preds = 0.0, 0.0, [], []
     with torch.set_grad_enabled(training):
         for inputs, targets in loader:
             inputs, targets = inputs.to(device, non_blocking=True), targets.to(device, non_blocking=True)
@@ -112,15 +147,16 @@ def run_epoch(model, loader, criterion, device, optimizer=None, scaler=None, amp
                 scaler.step(optimizer)
                 scaler.update()
             total_loss += loss.item() * len(targets)
+            total_nll += F.cross_entropy(logits.detach().float(), targets, reduction="sum").item()
             labels += targets.tolist()
             preds += logits.argmax(1).tolist()
     accuracy = float(np.mean(np.asarray(labels) == np.asarray(preds)))
-    return total_loss / len(labels), accuracy, labels, preds
+    return EpochResult(total_loss / len(labels), accuracy, total_nll / len(labels), labels, preds)
 
 
 @dataclass
 class FitResult:
-    history: pd.DataFrame  # 每个 epoch 一行：epoch、train_loss、train_acc、val_loss、val_acc、lr、seconds
+    history: pd.DataFrame  # 每个 epoch 一行：epoch、train_loss、train_acc、val_loss、val_acc、val_nll、lr、seconds
     best_epoch: int
     best_val_acc: float
     best_val_loss: float
@@ -142,7 +178,8 @@ def fit(
     """在 loaders["train"] 上训练 epochs 个 epoch，每个 epoch 后在 loaders["val"] 上评估。
 
     最优 epoch 取验证准确率最高者，同分时取验证损失更低者；每当出现更优的 epoch，调用
-    save_best(epoch, val_acc, val_loss) 保存当前权重。scheduler 不为 None 时在每个 epoch 末 step 一次，
+    save_best(epoch, val_acc, val_loss) 保存当前权重。val_loss 为 criterion 的值，val_nll 为不随 criterion
+    变化的交叉熵，用于比较不同的损失函数。scheduler 不为 None 时在每个 epoch 末 step 一次，
     history 的 lr 为该 epoch 训练时的学习率。每个 epoch 用 log 写一行，以 [name] 开头，更优的 epoch 末尾标 *。
     """
     scaler = torch.amp.GradScaler(device.type, enabled=amp)
@@ -150,18 +187,18 @@ def fit(
     for epoch in range(1, epochs + 1):
         start = time.perf_counter()
         lr = optimizer.param_groups[0]["lr"]
-        train_loss, train_acc, _, _ = run_epoch(model, loaders["train"], criterion, device, optimizer, scaler, amp)
-        val_loss, val_acc, _, _ = run_epoch(model, loaders["val"], criterion, device, amp=amp)
+        train = run_epoch(model, loaders["train"], criterion, device, optimizer, scaler, amp)
+        val = run_epoch(model, loaders["val"], criterion, device, amp=amp)
         if scheduler is not None:
             scheduler.step()
         seconds = time.perf_counter() - start
-        history.append({"epoch": epoch, "train_loss": train_loss, "train_acc": train_acc,
-                        "val_loss": val_loss, "val_acc": val_acc, "lr": lr, "seconds": seconds})
-        key = (val_acc, -val_loss)
+        history.append({"epoch": epoch, "train_loss": train.loss, "train_acc": train.accuracy, "val_loss": val.loss,
+                        "val_acc": val.accuracy, "val_nll": val.nll, "lr": lr, "seconds": seconds})
+        key = (val.accuracy, -val.loss)
         improved = best_key is None or key > best_key
         if improved:
             best_key, best_epoch = key, epoch
-            save_best(epoch, val_acc, val_loss)
-        log(f"[{name}] epoch {epoch:2d}  train loss {train_loss:.4f} acc {train_acc:.4f}  "
-            f"val loss {val_loss:.4f} acc {val_acc:.4f}  {seconds:.1f}s{'  *' if improved else ''}")
+            save_best(epoch, val.accuracy, val.loss)
+        log(f"[{name}] epoch {epoch:2d}  train loss {train.loss:.4f} acc {train.accuracy:.4f}  "
+            f"val loss {val.loss:.4f} acc {val.accuracy:.4f}  {seconds:.1f}s{'  *' if improved else ''}")
     return FitResult(pd.DataFrame(history), best_epoch, best_key[0], -best_key[1])

@@ -15,7 +15,7 @@ Industrial-Data-Analysis-and-Mining/
 ├── pyproject.toml             # 项目包 idam 与 pytest 配置
 ├── idam/                      # 项目源码包（可复用逻辑）
 │   ├── bearing/               # XJTU-SY：元数据、快照特征表、划分方案、包络谱、导出命令
-│   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练命令、探索绘图
+│   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练与对照实验命令、探索绘图
 ├── configs/                   # 配置文件（bearing.toml、neu.toml：数据目录、划分方案、训练超参数）
 ├── notebooks/                 # 探索分析 notebook（只调用 idam 中的函数）
 ├── tests/                     # pytest 测试，测试数据在临时目录中生成
@@ -69,6 +69,11 @@ conda run -n agents python -m idam.neu.export_split
 # 在 NEU-CLS 上微调 ResNet-18 与 EfficientNet-B0（GPU），结果写入 results/neu/cls/
 conda run -n agents python -m idam.neu.train_classifier
 conda run -n agents python -m idam.neu.train_classifier --model resnet18 --epochs 5   # 只跑一个模型
+
+# ResNet-18 学习率调度与损失函数对照实验（GPU，方案与种子见 configs/neu.toml 的 [ablation]），结果写入 results/neu/ablation/
+conda run -n agents python -m idam.neu.ablation
+conda run -n agents python -m idam.neu.ablation --group lr --variant step --seed 42   # 只跑一个组的一个方案、一个种子
+conda run -n agents python -m idam.neu.ablation --summary-only                        # 不训练，由已有结果重新生成对比表与曲线
 ```
 
 - 轴承数据探索与特征筛选见 `notebooks/bearing_eda.ipynb`（先运行 `fit_preprocessor`），NEU 数据探索见 `notebooks/neu_eda.ipynb`，图片同时保存到 `docs/report/figures/`。

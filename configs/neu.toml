@@ -11,8 +11,57 @@ split_seed = 42
 models = ["resnet18", "efficientnet_b0"]
 epochs = 30
 batch_size = 32
-lr = 1e-4            # AdamW，固定学习率；学习率调度对比见工单 #10
+lr = 1e-4            # AdamW；train_classifier 用固定学习率，学习率调度对比见 [ablation]
 weight_decay = 1e-4
 num_workers = 0      # 图片已读入内存，Windows 下单进程加载即可
 seed = 42
 amp = true           # GPU 上使用混合精度
+
+# ResNet-18 学习率调度与损失函数对照实验（工单 #10，python -m idam.neu.ablation）。
+# 每个方案只规定学习率调度和损失函数；优化器（AdamW，lr、weight_decay）、batch_size、epochs、增强、AMP 都取 [classifier]，
+# 与 train_classifier 的基线相同。随机种子取 seeds（覆盖 [classifier] 的 seed）。
+# 基线方案（固定学习率 + 交叉熵）在两组中共用，每个种子只训练一次。
+[ablation]
+model = "resnet18"
+seeds = [42, 43, 44]
+val_acc_threshold = 0.99   # 收敛速度：验证准确率首次达到该值、以及从此一直不低于该值的 epoch
+tail_epochs = 10           # 后期稳定性：最后 tail_epochs 个 epoch 的验证准确率均值与最小值
+
+[ablation.groups.lr]
+label = "学习率调度"
+variants = ["baseline", "step", "warmup_cosine"]   # 损失函数都是交叉熵
+
+[ablation.groups.loss]
+label = "损失函数"
+variants = ["baseline", "label_smoothing", "focal"]   # 学习率都固定为 1e-4
+
+# schedule.name：fixed（固定）、step（StepLR）、warmup_cosine（线性 warmup 后余弦退火），每个 epoch 末更新一次
+# loss.name：cross_entropy（可设 label_smoothing）、focal（gamma，可设 alpha = [6 个缺陷类别的权重]）
+[ablation.variants.baseline]
+label = "固定 + 交叉熵（基线）"
+schedule = { name = "fixed" }
+loss = { name = "cross_entropy" }
+
+[ablation.variants.step]
+label = "StepLR"
+# 按 torchvision 参考训练方案（90 个 epoch，每 30 个 epoch 乘 0.1）等比缩到 30 个 epoch：
+# 第 1~10 个 epoch 1e-4，11~20 为 1e-5，21~30 为 1e-6
+schedule = { name = "step", step_size = 10, gamma = 0.1 }
+loss = { name = "cross_entropy" }
+
+[ablation.variants.warmup_cosine]
+label = "warmup + 余弦退火"
+# 前 3 个 epoch 从 0.1 × lr 线性升到 lr（1e-5、4e-5、7e-5），之后 27 个 epoch 从 1e-4 余弦退火到 eta_min
+schedule = { name = "warmup_cosine", warmup_epochs = 3, start_factor = 0.1, eta_min = 0.0 }
+loss = { name = "cross_entropy" }
+
+[ablation.variants.label_smoothing]
+label = "label smoothing（ε = 0.1）"
+schedule = { name = "fixed" }
+loss = { name = "cross_entropy", label_smoothing = 0.1 }
+
+[ablation.variants.focal]
+label = "Focal Loss（γ = 2）"
+# 各缺陷类别训练图片数相同（各 210 张），不设 alpha
+schedule = { name = "fixed" }
+loss = { name = "focal", gamma = 2.0 }
