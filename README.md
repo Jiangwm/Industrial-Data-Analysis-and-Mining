@@ -82,7 +82,7 @@ conda run -n agents python -m idam.neu.export_yolo
 # 训练前会自动重新生成 results/neu/yolo/；COCO 预训练权重 yolo11n.pt 首次运行时下载到 results/neu/det/pretrained/
 conda run -n agents python -m idam.neu.train_detector
 conda run -n agents python -m idam.neu.train_detector --epochs 3 --name try   # 快速试跑，输出到 results/neu/det/try/
-conda run -n agents python -m idam.neu.train_detector --eval-only             # 不训练，用已有 best.pt 重新评估与测速
+conda run -n agents python -m idam.neu.train_detector --eval-only             # 不训练、不重新转换：用已有 best.pt 在已有的 results/neu/yolo/ 上重新评估与测速
 ```
 
 - 轴承数据探索与特征筛选见 `notebooks/bearing_eda.ipynb`（先运行 `fit_preprocessor`），NEU 数据探索见 `notebooks/neu_eda.ipynb`，图片同时保存到 `docs/report/figures/`。

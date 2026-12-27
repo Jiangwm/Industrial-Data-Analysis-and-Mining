@@ -1,10 +1,10 @@
 """按部署阈值统计检测结果：把检测器输出的框与标注框匹配，得到带“背景”的混淆矩阵（工单 #11）。
 
 mAP 由 Ultralytics 在 conf = 0.001 下计算，衡量的是整条 PR 曲线；质检智能体实际只用置信度不低于部署阈值
-（默认 0.25）的框。这里用这些框统计每个缺陷类别有多少标注框被正确检出、检成了别的类别、漏检，以及多少框是误检。
+（[detector] 的 conf）的框。这里用这些框统计每个缺陷类别有多少标注框被正确检出、检成了别的类别、漏检，以及多少框是误检。
 
 匹配规则与 Ultralytics 的 ConfusionMatrix 相同：不区分类别，按置信度从高到低，每个检出框认领尚未被认领、
-IoU 最大且大于阈值（默认 0.5，与 mAP@0.5 一致）的标注框。
+IoU 最大且大于阈值（[detector] 的 match_iou，与 mAP@0.5 一致时取 0.5）的标注框。
 """
 
 from collections.abc import Sequence
@@ -15,8 +15,8 @@ import numpy as np
 import pandas as pd
 
 from idam.neu.detector import DetectedBox
-from idam.neu.metadata import CLASS_NAMES, CLASS_ZH
-from idam.neu.yolo_dataset import CLASS_ID, distinct_boxes, image_size, voc_box_edges
+from idam.neu.metadata import CLASS_ID, CLASS_NAMES, CLASS_ZH
+from idam.neu.yolo_dataset import distinct_boxes, image_size, voc_box_edges
 
 BACKGROUND = len(CLASS_NAMES)  # 混淆矩阵最后一行 / 列：背景（行：误检，列：漏检）
 
@@ -29,6 +29,10 @@ class TruthBox(NamedTuple):
     y1: float
     x2: float
     y2: float
+
+    @property
+    def xyxy(self) -> tuple[float, float, float, float]:
+        return self.x1, self.y1, self.x2, self.y2
 
 
 def truth_boxes(xml_path: str | Path, image_path: str | Path) -> list[TruthBox]:
@@ -49,17 +53,17 @@ def box_iou(a: Sequence[float], b: Sequence[float]) -> float:
 def match_detections(truth: Sequence[TruthBox], detections: Sequence[DetectedBox], iou_thres: float = 0.5) -> np.ndarray:
     """一张图的混淆矩阵，形状 (7, 7)：行为真实类别，列为检出类别，下标 6 为背景。
 
-    m[t, p]：类别 t 的标注框被检为类别 p；m[t, 6]：类别 t 的标注框漏检；m[6, p]：类别 p 的检出框没有对应的标注框（误检）。
+    matrix[t, p]：类别 t 的标注框被检为类别 p；matrix[t, 6]：类别 t 的标注框漏检；
+    matrix[6, p]：类别 p 的检出框没有对应的标注框（误检）。
     """
     matrix = np.zeros((BACKGROUND + 1, BACKGROUND + 1), dtype=int)
     claimed: set[int] = set()
     for det in sorted(detections, key=lambda d: -d.confidence):
-        det_xyxy = (det.x1, det.y1, det.x2, det.y2)
         best, best_iou = None, iou_thres
         for i, t in enumerate(truth):
             if i in claimed:
                 continue
-            iou = box_iou(t[1:], det_xyxy)
+            iou = box_iou(t.xyxy, det.xyxy)
             if iou > best_iou:
                 best, best_iou = i, iou
         if best is None:
@@ -73,10 +77,18 @@ def match_detections(truth: Sequence[TruthBox], detections: Sequence[DetectedBox
     return matrix
 
 
+def detection_rates(correct: int, n_truth: int, n_detected: int) -> dict[str, float]:
+    """按框计的检出率 = correct / n_truth 与精确率 = correct / n_detected；分母为 0 时为 NaN（无定义）。"""
+    return {
+        "recall": correct / n_truth if n_truth else np.nan,
+        "precision": correct / n_detected if n_detected else np.nan,
+    }
+
+
 def deployment_summary(matrix: np.ndarray) -> pd.DataFrame:
     """由混淆矩阵得到各缺陷类别的标注框数、正确检出、检错类别、漏检、误检，以及按框计的检出率与精确率。
 
-    检出率 = 正确检出 / 标注框数；精确率 = 正确检出 / 检为该类的框数（含检错类别和误检）；分母为 0 时为 NaN。
+    检出率 = 正确检出 / 标注框数；精确率 = 正确检出 / 检为该类的框数（含检错类别和误检）；见 detection_rates。
     """
     rows = []
     for c, name in enumerate(CLASS_NAMES):
@@ -87,7 +99,15 @@ def deployment_summary(matrix: np.ndarray) -> pd.DataFrame:
             "defect_class": name, "zh": CLASS_ZH[name], "n_boxes": n_truth, "correct": correct,
             "wrong_class": n_truth - correct - int(matrix[c, BACKGROUND]), "missed": int(matrix[c, BACKGROUND]),
             "false_positive": int(matrix[BACKGROUND, c]), "n_detected": predicted,
-            "recall": correct / n_truth if n_truth else np.nan,
-            "precision": correct / predicted if predicted else np.nan,
+            **detection_rates(correct, n_truth, predicted),
         })
     return pd.DataFrame(rows)
+
+
+def deployment_totals(matrix: np.ndarray) -> dict:
+    """全部缺陷类别合计的标注框数、检出框数、正确检出，以及检出率与精确率（规则同 deployment_summary）。"""
+    n_truth = int(matrix[:BACKGROUND].sum())
+    n_detected = int(matrix[:, :BACKGROUND].sum())
+    correct = int(np.trace(matrix[:BACKGROUND, :BACKGROUND]))
+    return {"n_boxes": n_truth, "n_detected": n_detected, "correct": correct,
+            **detection_rates(correct, n_truth, n_detected)}

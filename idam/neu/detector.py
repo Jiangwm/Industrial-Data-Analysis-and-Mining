@@ -2,8 +2,12 @@
 
 后续工单会定义抽象的检测器接口，这里只提供 YOLO 实现。框的缺陷类别为 idam.neu.metadata.DEFECT_CLASSES 中的
 name（如 "rolled-in_scale"），坐标为原图像素坐标。权重由 python -m idam.neu.train_detector 生成。
+
+置信度阈值、NMS IoU 阈值与输入尺寸只在 configs/neu.toml 的 [detector] 中设置一处：用
+YoloDetector.from_config(weights, config["detector"]) 创建检测器，与训练、评估所用的值一致。
 """
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -12,10 +16,6 @@ import numpy as np
 from PIL import Image
 
 from idam.neu.metadata import CLASS_NAMES
-
-DEFAULT_CONF = 0.25  # 与 Ultralytics predict 的默认值相同
-DEFAULT_IOU = 0.5  # NMS 的 IoU 阈值，与 Ultralytics 8.4 predict 的默认值相同
-DEFAULT_IMGSZ = 416
 
 
 @dataclass(frozen=True)
@@ -28,6 +28,10 @@ class DetectedBox:
     y1: float
     x2: float
     y2: float
+
+    @property
+    def xyxy(self) -> tuple[float, float, float, float]:
+        return self.x1, self.y1, self.x2, self.y2
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -60,10 +64,12 @@ class YoloDetector:
         iou: NMS 的 IoU 阈值。
         imgsz: 推理输入尺寸，与训练相同。
         device: 推理设备，如 "cpu"、0；None 时由 Ultralytics 选择（有 GPU 时用 GPU）。
+
+    conf、iou、imgsz 没有默认值，按配置创建时用 from_config。
     """
 
-    def __init__(self, weights: str | Path | Any, conf: float = DEFAULT_CONF, iou: float = DEFAULT_IOU,
-                 imgsz: int = DEFAULT_IMGSZ, device: str | int | None = None):
+    def __init__(self, weights: str | Path | Any, conf: float, iou: float, imgsz: int,
+                 device: str | int | None = None):
         if isinstance(weights, (str, Path)):
             path = Path(weights)
             if not path.is_file():
@@ -77,12 +83,36 @@ class YoloDetector:
         if names != CLASS_NAMES:
             raise ValueError(f"检测器的类别 {names} 与 NEU 缺陷类别 {CLASS_NAMES} 不一致")
         self.model = model
-        self.predict_args: dict[str, Any] = {"conf": conf, "iou": iou, "imgsz": imgsz, "device": device, "verbose": False}
+        self._conf, self._iou, self._imgsz, self._device = conf, iou, imgsz, device
         self.last_speed: dict[str, float] | None = None  # 最近一次 detect 的预处理、推理、后处理用时（毫秒）
+
+    @classmethod
+    def from_config(cls, weights: str | Path | Any, detector_cfg: Mapping[str, Any],
+                    device: str | int | None = None) -> "YoloDetector":
+        """按配置的 [detector] 段（config["detector"]）中的 conf、iou、imgsz 创建检测器。"""
+        return cls(weights, conf=detector_cfg["conf"], iou=detector_cfg["iou"], imgsz=detector_cfg["imgsz"],
+                   device=device)
+
+    @property
+    def conf(self) -> float:
+        return self._conf
+
+    @property
+    def iou(self) -> float:
+        return self._iou
+
+    @property
+    def imgsz(self) -> int:
+        return self._imgsz
+
+    @property
+    def device(self) -> str | int | None:
+        return self._device
 
     def detect(self, image: Any) -> list[DetectedBox]:
         """检测一张图片，返回按置信度从高到低排列的框；没有检出时返回空列表。"""
-        result = self.model.predict(_source(image), **self.predict_args)[0]
+        result = self.model.predict(_source(image), conf=self.conf, iou=self.iou, imgsz=self.imgsz,
+                                    device=self.device, verbose=False)[0]
         self.last_speed = dict(result.speed)
         boxes = result.boxes
         detected = [

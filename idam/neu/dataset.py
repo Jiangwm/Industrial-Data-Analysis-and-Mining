@@ -22,7 +22,11 @@ SPLIT_SEED = 42
 _STEM = re.compile(r"^(?P<prefix>.+)_(?P<number>\d+)$")
 
 
-def _parse_stem(path: Path) -> tuple[str, int]:
+def parse_stem(path: Path) -> tuple[str, int]:
+    """文件名主干 <类别前缀>_<编号> → (类别前缀, 编号)，如 rolled-in_scale_12.jpg → ("rolled-in_scale", 12)。
+
+    前缀为 NEU-DET 的类别名或 NEU-CLS 的缩写，本函数不检查前缀是否已知；格式不符时报 ValueError。
+    """
     m = _STEM.match(path.stem)
     if not m:
         raise ValueError(f"文件名不符合 <类别>_<编号> 格式：{path.name}")
@@ -47,7 +51,7 @@ def scan_cls(cls_dir: str | Path) -> pd.DataFrame:
     """
     rows = []
     for path in Path(cls_dir).glob("*.bmp"):
-        prefix, number = _parse_stem(path)
+        prefix, number = parse_stem(path)
         if prefix not in BY_CLS_PREFIX:
             raise ValueError(f"未知的 NEU-CLS 类别前缀 {prefix!r}：{path.name}")
         name = BY_CLS_PREFIX[prefix].name
@@ -74,7 +78,7 @@ def scan_det(det_dir: str | Path) -> pd.DataFrame:
         raise ValueError(f"NEU-DET 图片与标注不一一对应：缺少标注 {no_xml[:5]}，缺少图片 {no_jpg[:5]}")
     rows = []
     for stem, image in images.items():
-        prefix, number = _parse_stem(image)
+        prefix, number = parse_stem(image)
         if prefix not in CLASS_NAMES:
             raise ValueError(f"未知的 NEU-DET 类别前缀 {prefix!r}：{image.name}")
         rows.append({

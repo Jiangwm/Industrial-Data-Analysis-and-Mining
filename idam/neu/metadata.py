@@ -22,6 +22,7 @@ DEFECT_CLASSES: tuple[DefectClass, ...] = (
     DefectClass("scratches", "Sc", "划痕"),
 )
 CLASS_NAMES: tuple[str, ...] = tuple(d.name for d in DEFECT_CLASSES)
+CLASS_ID: dict[str, int] = {name: i for i, name in enumerate(CLASS_NAMES)}  # 类别名 → 类别 ID（YOLO 标签、混淆矩阵下标）
 CLASS_ZH: dict[str, str] = {d.name: d.zh for d in DEFECT_CLASSES}
 BY_CLS_PREFIX: dict[str, DefectClass] = {d.cls_prefix: d for d in DEFECT_CLASSES}
 

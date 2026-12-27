@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from idam.config import PROJECT_ROOT, load_config, project_path
+from idam.config import load_config, project_path, project_relative
 from idam.neu.dataset import build_split_table
 from idam.neu.eda import split_counts
 
@@ -25,20 +25,21 @@ def split_from_config(config: dict) -> pd.DataFrame:
     )
 
 
-def _relative(path: Path) -> str:
-    try:
-        return path.resolve().relative_to(PROJECT_ROOT).as_posix()
-    except ValueError:
-        return path.as_posix()
-
-
 def write_split(table: pd.DataFrame, out_path: Path) -> Path:
     out = table.copy()
     for col in PATH_COLUMNS:
-        out[col] = out[col].map(_relative)
+        out[col] = out[col].map(project_relative)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out.to_csv(out_path, index=False)
     return out_path
+
+
+def read_split(path: Path) -> pd.DataFrame:
+    """读入 write_split 写出的划分表，路径列按项目根目录解析为 Path。"""
+    table = pd.read_csv(path)
+    for col in PATH_COLUMNS:
+        table[col] = table[col].map(project_path)
+    return table
 
 
 def main(argv: list[str] | None = None) -> Path:

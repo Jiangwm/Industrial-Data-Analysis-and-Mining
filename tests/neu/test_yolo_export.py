@@ -4,8 +4,9 @@ from PIL import Image
 import pytest
 import yaml
 
+from idam.config import load_config
 from idam.neu.dataset import SUBSETS, Box, build_split_table
-from idam.neu.export_yolo import main
+from idam.neu.export_yolo import main, read_exported
 from idam.neu.metadata import CLASS_NAMES
 from idam.neu.yolo_dataset import export_yolo, voc_box_to_yolo, yolo_counts, yolo_labels
 
@@ -253,3 +254,29 @@ def test_command_line_writes_the_shared_split_and_the_yolo_dataset(neu_root, wri
     assert exported == dict(zip(split["image_id"], split["subset"]))
     assert (results / "split.csv").exists()
     assert (results / "yolo" / "counts.csv").exists()
+
+
+def test_reading_the_exported_dataset_checks_it_against_the_split_without_rewriting(neu_root, write_neu, tmp_path):
+    write_neu(n_per_class=10)
+    config_path = tmp_path / "neu.toml"
+    results = tmp_path / "results"
+    config_path.write_text(CONFIG.format(root=neu_root.as_posix(), results=results.as_posix()), encoding="utf-8")
+    data_yaml = main(["--config", str(config_path)])
+    config = load_config(config_path)
+    before = {p: p.stat().st_mtime_ns for p in results.rglob("*") if p.is_file()}
+
+    split, found = read_exported(config)
+
+    assert found == data_yaml
+    expected = build_split_table(neu_root / "NEU-CLS", neu_root / "NEU-DET")
+    for col in ("image_id", "subset", "det_image", "det_annotation"):
+        assert split[col].tolist() == expected[col].tolist()
+    assert {p: p.stat().st_mtime_ns for p in results.rglob("*") if p.is_file()} == before
+
+    next((results / "yolo" / "images" / "test").iterdir()).unlink()
+    with pytest.raises(SystemExit, match="test 子集.*export_yolo"):
+        read_exported(config)
+
+    data_yaml.write_text(data_yaml.read_text(encoding="utf-8").replace("path: ", "path: /moved"), encoding="utf-8")
+    with pytest.raises(SystemExit, match="path.*export_yolo"):
+        read_exported(config)

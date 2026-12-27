@@ -68,7 +68,8 @@ schedule = { name = "fixed" }
 loss = { name = "focal", gamma = 2.0 }
 
 # NEU-DET 缺陷检测（工单 #11，python -m idam.neu.train_detector）。
-# 按共用划分表生成 <results_dir>/yolo/（同 python -m idam.neu.export_yolo），输出到 <results_dir>/det/<name>/。
+# 训练前按共用划分表生成 <results_dir>/yolo/（同 python -m idam.neu.export_yolo），输出到 <results_dir>/det/<name>/；
+# --eval-only 不重新生成，直接用已有的 <results_dir>/yolo/。
 [detector]
 name = "yolo11n"
 weights = "yolo11n.pt"   # Ultralytics 的 COCO 预训练权重；不存在时下载到 <results_dir>/det/pretrained/
@@ -78,9 +79,10 @@ iou = 0.5                # 推理时 NMS 的 IoU 阈值（Ultralytics 8.4 predic
 match_iou = 0.5          # 部署阈值统计中检出框与标注框的匹配阈值，与 mAP@0.5 一致
 fps_warmup = 20          # 测速前先在前 20 张测试图上预热
 
-# 原样传给 Ultralytics model.train()；model、data、imgsz、project、name、exist_ok、device 由 train_detector 设置
+# 原样传给 Ultralytics model.train()。由 train_detector 设置的参数不能写在这里，清单见
+# idam/neu/train_detector.py 的 RESERVED_TRAIN_ARGS（其中 split 保证训练中的验证与 best.pt 的选择只用验证集）。
 [detector.train]
-epochs = 300             # 每个 epoch 约 4.4 s（RTX 4070 Laptop），共约 25 min
+epochs = 300             # 实测每个 epoch 约 4.6 s（RTX 4070 Laptop），model.train() 共约 23.7 min
 batch = 16
 patience = 0             # 0 表示不早停：保证最后 close_mosaic 个 epoch（关闭 Mosaic）一定会跑到
 close_mosaic = 10        # 最后 10 个 epoch 关闭 Mosaic，让模型适应不拼接的原图

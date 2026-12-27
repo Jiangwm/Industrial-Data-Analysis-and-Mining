@@ -23,10 +23,9 @@ from PIL import Image
 import yaml
 
 from idam.config import project_path
-from idam.neu.dataset import SUBSETS, Box, read_voc_boxes, read_voc_size
-from idam.neu.metadata import CLASS_NAMES
+from idam.neu.dataset import SUBSETS, Box, parse_stem, read_voc_boxes, read_voc_size
+from idam.neu.metadata import CLASS_ID, CLASS_NAMES
 
-CLASS_ID: dict[str, int] = {name: i for i, name in enumerate(CLASS_NAMES)}
 DATA_YAML = "data.yaml"
 _GENERATED = ("images", "labels")  # 重新生成前整个删除的子目录
 
@@ -137,7 +136,7 @@ def yolo_counts(out_dir: str | Path) -> pd.DataFrame:
     counts = pd.DataFrame(0, index=list(CLASS_NAMES), columns=[f"{k}_{s}" for k in ("images", "boxes") for s in SUBSETS])
     for subset in SUBSETS:
         for image in (out_dir / "images" / subset).iterdir():
-            counts.loc[image.stem.rsplit("_", 1)[0], f"images_{subset}"] += 1
+            counts.loc[parse_stem(image)[0], f"images_{subset}"] += 1
         for label in (out_dir / "labels" / subset).glob("*.txt"):
             for line in label.read_text(encoding="utf-8").splitlines():
                 counts.loc[CLASS_NAMES[int(line.split()[0])], f"boxes_{subset}"] += 1
