@@ -52,16 +52,19 @@ def _snapshot_accuracy(clf: CnnFailureLocationClassifier, signals: list[np.ndarr
     return float((pred == rows["failure_location"].to_numpy()).mean())
 
 
-def check_class_weight(mode: str) -> str:
-    """[cnn] class_weight 只能取 CLASS_WEIGHTS 中的值，拼错时报 ValueError，避免悄悄关掉类别加权。"""
+def check_class_weight(mode: str, section: str = "cnn") -> str:
+    """[section] class_weight 只能取 CLASS_WEIGHTS 中的值，拼错时报 ValueError，避免悄悄关掉类别加权。
+
+    section 为配置节名，只用于报错信息；1D-CNN（[cnn]）与 RNN / LSTM（[rnn]）共用。
+    """
     if mode not in CLASS_WEIGHTS:
-        raise ValueError(f"[cnn] class_weight 应为 {' 或 '.join(map(repr, CLASS_WEIGHTS))}，实际为 {mode!r}")
+        raise ValueError(f"[{section}] class_weight 应为 {' 或 '.join(map(repr, CLASS_WEIGHTS))}，实际为 {mode!r}")
     return mode
 
 
-def class_weights(mode: str, y: np.ndarray, n_classes: int) -> np.ndarray | None:
-    """交叉熵的类别权重。"balanced" 与 scikit-learn 相同：n / (类别数 × 该类片段数)；"none" 不加权，返回 None。"""
-    if check_class_weight(mode) == "none":
+def class_weights(mode: str, y: np.ndarray, n_classes: int, section: str = "cnn") -> np.ndarray | None:
+    """交叉熵的类别权重。"balanced" 与 scikit-learn 相同：n / (类别数 × 该类样本数)；"none" 不加权，返回 None。"""
+    if check_class_weight(mode, section) == "none":
         return None
     counts = np.bincount(y, minlength=n_classes)
     return len(y) / (n_classes * counts)

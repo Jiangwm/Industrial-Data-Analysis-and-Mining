@@ -16,7 +16,7 @@ from idam.bearing.classifier import probability_frame
 from idam.bearing.dataset import check_bearing_data
 from idam.bearing.metadata import FAILURE_LOCATIONS
 from idam.bearing.preprocessing import combine_baselines, require_baselines
-from idam.bearing.splits import SplitScheme, build_split_table
+from idam.bearing.splits import SplitScheme, build_split_table, mark_validation
 
 SEGMENT_LENGTH = 2560  # 0.1 s
 BASELINE_COLUMNS = ("h_rms", "v_rms")  # 健康基线中水平、竖直通道的 RMS，列名同 compute_health_baselines
@@ -30,15 +30,9 @@ def cnn_snapshot_table(data_root: str | Path, scheme: SplitScheme, val_fraction:
     test 是测试子集。每个训练轴承训练窗口中时间最晚的 val_fraction（四舍五入，至少留 1 个训练快照）
     改为 val，只用于选最优 epoch，测试快照不参与训练和模型选择。
     """
-    if not 0 <= val_fraction < 1:
+    if not 0 <= val_fraction < 1:  # 先检查参数再读取数据
         raise ValueError(f"验证比例应在 [0, 1) 内，实际为 {val_fraction}")
-    table = build_split_table(data_root, scheme, with_features=False)
-    train = table[table["subset"] == "train"]
-    for _, rows in train.groupby("bearing_id"):
-        n_val = min(int(val_fraction * len(rows) + 0.5), len(rows) - 1)
-        if n_val > 0:
-            table.loc[rows.sort_values("snapshot_index").index[-n_val:], "subset"] = "val"
-    return table
+    return mark_validation(build_split_table(data_root, scheme, with_features=False), val_fraction)
 
 
 def load_signals(data_root: str | Path, snapshots: pd.DataFrame) -> list[np.ndarray]:

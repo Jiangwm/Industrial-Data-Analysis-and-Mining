@@ -45,6 +45,23 @@ class_weight = "balanced"   # "balanced"：交叉熵按训练片段的类别频�
 amp = true                  # CUDA 混合精度
 seed = 42
 
+# RNN / LSTM 失效部位分类（idam.bearing.train_rnn，序列构造见 idam.bearing.sequence）：序列终点与 [classifier]
+# 相同（split 的 train / test 子集），输入为同一轴承以终点结尾的 seq_len 个连续快照的特征（可以早于终点所在窗口），
+# 特征为 [preprocessor] 预处理器的输出（与随机森林 / SVM 共用）；准确率曲线分箱沿用 [classifier] accuracy_bin_width
+[rnn]
+models = ["rnn", "lstm"]
+seq_len = 10                # 每个序列 10 个连续快照（10 分钟）；不足时用最早的快照补齐
+val_fraction = 0.2          # 每个训练轴承时间最晚的 20% 终点作验证集，只用于选最优 epoch
+hidden_size = 64
+num_layers = 1
+dropout = 0.3               # 最后一个时刻的隐状态进入全连接层前的 Dropout
+epochs = 60
+batch_size = 32
+lr = 1e-3                   # AdamW 初始学习率，按余弦退火降到 0
+weight_decay = 1e-4
+class_weight = "balanced"   # 同 [cnn]：交叉熵按训练序列的类别频率加权；"none" 不加权
+seed = 42
+
 # 剩余寿命回归（idam.bearing.train_rul，见 docs/adr/0002-rul-training-window.md）：标签为归一化剩余寿命。
 # 训练取训练轴承 train_progress 内的快照（每个轴承最多 200 个），测试取测试轴承从 eval_intervals 最小起点
 # 到最大终点的全部快照，在每个 (lo, hi] 上评估。训练窗口须覆盖测试区间：随机森林的输出不低于训练标签下限，
@@ -66,3 +83,18 @@ learning_rate = 0.05
 max_depth = 3
 subsample = 0.8
 random_state = 42
+
+# LSTM 剩余寿命回归（idam.bearing.train_rul_lstm）：训练、测试终点与按轴承留一的各折同上，每折的预处理器也同上；
+# 输入为以终点结尾的 seq_len 个连续快照的特征。每折的 epoch 数由内层按轴承留一选出（依次留出一个训练轴承作验证），
+# 再用全部训练轴承训练 n_members 个随机种子不同的 LSTM：点估计取平均，区间取 [rul] quantiles 分位数
+[rul.lstm]
+seq_len = 10
+hidden_size = 32
+num_layers = 1
+dropout = 0.2
+epochs = 80                  # 内层验证的 epoch 数上限；学习率按它余弦退火，最终模型在选出的 epoch 处停止
+batch_size = 32
+lr = 1e-3
+weight_decay = 1e-4
+n_members = 5
+seed = 42

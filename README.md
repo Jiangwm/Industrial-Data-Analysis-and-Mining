@@ -53,6 +53,16 @@ conda run -n agents python -m idam.bearing.train_cnn
 # 训练随机森林 / GBR 剩余寿命回归，结果写入 results/bearing/rul/<划分方案>/
 conda run -n agents python -m idam.bearing.train_rul
 
+# 在 10 个连续快照的特征序列上训练 RNN / LSTM 失效部位分类器（GPU），结果写入 results/bearing/cls/<划分方案>/rnn/、lstm/，并更新同目录的 summary.csv
+conda run -n agents python -m idam.bearing.train_rnn
+conda run -n agents python -m idam.bearing.train_rnn --model lstm --epochs 5   # 只跑一个模型、快速试跑
+
+# 在同样的特征序列上训练 LSTM 剩余寿命回归（GPU，按轴承留一，内层留一选 epoch，5 个随机种子集成），结果写入 results/bearing/rul/<划分方案>/lstm/
+conda run -n agents python -m idam.bearing.train_rul_lstm
+
+# 由各模型的指标文件生成分类、回归模型对比表与准确率对比图，写入 results/bearing/comparison/<划分方案>/
+conda run -n agents python -m idam.bearing.compare_models
+
 # 导出 NEU 共用划分表到 results/neu/split.csv
 conda run -n agents python -m idam.neu.export_split
 
