@@ -28,3 +28,22 @@ random_state = 42
 C = 1.0
 gamma = "scale"
 random_state = 42
+
+# 剩余寿命回归（idam.bearing.train_rul）：训练为划分方案的 train 子集，标签为归一化剩余寿命；
+# 测试取 test 轴承从测试起点到 100% 寿命进度的全部快照，在 eval_intervals 的每个 (lo, hi] 上评估
+[rul]
+models = ["random_forest", "gbr"]
+eval_intervals = [[0.55, 0.70], [0.55, 1.0]]
+quantiles = [0.1, 0.9]       # 剩余寿命区间的下、上分位数
+
+[rul.random_forest]          # 区间取各棵树预测的分位数
+n_estimators = 300
+min_samples_leaf = 2
+random_state = 42
+
+[rul.gbr]                    # 区间由两个分位数损失的 GBR 给出，参数与点估计模型相同
+n_estimators = 300
+learning_rate = 0.05
+max_depth = 3
+subsample = 0.8
+random_state = 42

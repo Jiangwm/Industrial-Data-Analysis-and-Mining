@@ -47,6 +47,9 @@ conda run -n agents python -m idam.bearing.fit_preprocessor
 # 训练随机森林 / SVM 失效部位分类基线，结果写入 results/bearing/cls/<划分方案>/
 conda run -n agents python -m idam.bearing.train_classifier
 
+# 训练随机森林 / GBR 剩余寿命回归，结果写入 results/bearing/rul/<划分方案>/
+conda run -n agents python -m idam.bearing.train_rul
+
 # 导出 NEU 共用划分表到 results/neu/split.csv
 conda run -n agents python -m idam.neu.export_split
 
