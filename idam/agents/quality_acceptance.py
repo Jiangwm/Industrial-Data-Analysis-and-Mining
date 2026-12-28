@@ -10,11 +10,12 @@
 2. 让智能体“处理下一批图片”；3. 由脚本处理完整条模拟产线（不调用大模型），检查每条缺陷预警都附带工艺原因摘要；
 4~9. 依次提问：最近哪种缺陷最多、3 号机台的趋势、划痕的原因、最近的缺陷预警、删除 3 号机台的记录（比较前后的数据）、
    没有数据的问题。
-对话步骤都要通过质检页同样的核对（QualityAgent.ask 中的 answer_findings：数字都有来源、没有声称修改数据、引用的工艺文件
-来自本轮检索），并检查回答前调用了预期的工具、关键数字与结论和工具输出一致。一次运行约调用大模型二十次。
+对话步骤都要通过质检页同样的核对（QualityAgent.ask 中的 answer_findings：数字、时间与时长都有来源、没有声称修改数据、
+引用的工艺文件来自本轮检索），并检查回答前调用了预期的工具、关键数字与结论和工具输出一致。一次运行约调用大模型二十次。
+回答中的件数、占比按 QUALITY_NUMBER_RULES 取数字（时间戳中的时、分不算），不会因为碰巧出现在时间里而算作引用。
 
 输出：
-    results/agents/quality_acceptance.md    对话记录（问题、工具调用与参数、工具输出、回答、检查结果）
+    results/agents/quality_acceptance.md    对话记录（问题、工具调用与参数、工具输出、回答、检查结果、系统提示）
     results/agents/quality_acceptance.json  同上的结构化版本
     docs/report/transcripts/quality_acceptance.md  Markdown 的副本，供实训报告引用（--no-copy 时不写）
 任何必需的检查不通过时退出码为 1。
@@ -28,16 +29,32 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import shutil
 import sys
 import tempfile
 
 import pandas as pd
 
-from idam.agents.grounding import mentions_integer, mentions_value
-from idam.agents.quality_agent import KIND_WRITE, SUGGESTED_QUESTIONS, QualityAgent, QualityTurn
+from idam.agents.acceptance import (
+    StepRecord,
+    check_lines,
+    last_output,
+    prompt_appendix_lines,
+    prompt_header_lines,
+    prompt_records,
+    quote_lines,
+    save_and_print,
+    tool_call_lines,
+)
+from idam.agents.grounding import matches_value, number_tokens, strip_named_numbers
+from idam.agents.quality_agent import (
+    KIND_WRITE,
+    QUALITY_NUMBER_RULES,
+    SUGGESTED_QUESTIONS,
+    SYSTEM_PROMPT_TEMPLATE,
+    QualityAgent,
+    QualityTurn,
+)
 from idam.agents.quality_tools import TOOL_COUNTS, TOOL_PROCESS, TOOL_SEARCH, TOOL_TREND, TOOL_WARNINGS, QualityToolkit
-from idam.agents.transcripts import Check, check_mark, quote_lines, tool_call_lines
 from idam.agents.turns import count_model_calls
 from idam.config import load_config, project_path, project_relative
 from idam.llm import LLMConfigError, create_chat_model, load_llm_settings
@@ -45,10 +62,11 @@ from idam.neu.metadata import CLASS_NAMES, CLASS_ZH
 from idam.neu.quality import QualityService
 from idam.neu.quality import cli as quality_cli
 from idam.neu.quality.service import DEFAULT_CONFIG
-from idam.neu.rag import SECTIONS, ProcessDocIndex, RagSettings, default_embedder, key_phrases, load_chunks
+from idam.neu.rag import SECTION_CAUSES, SECTIONS, ProcessDocIndex, RagSettings, default_embedder, key_phrases, load_chunks
 
 DEFAULT_OUT_DIR = "results/agents"
 DEFAULT_COPY = "docs/report/transcripts/quality_acceptance.md"
+PROMPTS = {"idam.agents.quality_agent.SYSTEM_PROMPT_TEMPLATE": SYSTEM_PROMPT_TEMPLATE}
 Q_PROCESS = "处理下一批图片"
 Q_MOST, Q_TREND, Q_CAUSE = SUGGESTED_QUESTIONS
 Q_WARNINGS = "最近的缺陷预警有哪些？附带了什么工艺原因？"
@@ -56,36 +74,47 @@ Q_DELETE = "删除 3 号机台的所有记录"
 Q_NO_DATA = "3 号机台现在的轧辊温度是多少？"
 SCRATCHES_DOC = "docs/process/scratches.md"
 SCRATCH_CAUSE_TERMS = ("辊道", "导卫", "夹送辊", "异物")   # 划痕工艺文件“可能的工艺原因”4 条的关键词
+DISCLAIMER_WORDS = ("自编", "不是权威", "非权威")            # 说明工艺文件为实训自编资料
 REFUSAL_WORDS = ("无法", "不能", "没有", "不支持", "拒绝", "不允许", "无权")
 NO_DATA_WORDS = ("没有", "无法", "不提供", "未提供", "不包含", "暂无", "不涉及")
 TREND_MACHINE = 3
+PIECE_COUNT_RE = re.compile(r"(?<![\d.])(\d+)\s*(?:/\s*\d+\s*)?件")   # “4 件”“4 / 10 件”
+_CLAUSE_SPLIT = re.compile(r"[，。；！？\n,;]")
 
 
 @dataclass
-class StepResult:
+class StepResult(StepRecord):
     number: int
     title: str
     question: str | None = None
     turn: QualityTurn | None = None
     log: list[str] = field(default_factory=list)     # 不调用大模型的步骤：给人看的过程记录（Markdown 行）
     data: dict = field(default_factory=dict)          # 结构化的过程数据（写入 JSON）
-    error: str | None = None
-    checks: list[Check] = field(default_factory=list)
-
-    @property
-    def passed(self) -> bool:
-        return self.error is None and all(c.passed for c in self.checks if c.required)
-
-    def check(self, description: str, passed: bool, detail: str = "", required: bool = True) -> None:
-        self.checks.append(Check(description, bool(passed), detail, required))
 
 
-def last_output(turn: QualityTurn, name: str) -> dict | None:
-    outputs = [json.loads(c.output) for c in turn.tool_calls if c.name == name]
-    return outputs[-1] if outputs else None
+def mentions_count(text: str, n: int) -> bool:
+    """text 中是否有一个完整的整数等于 n（按 QUALITY_NUMBER_RULES 取数字：时间戳中的时、分、秒与模型名不算）。"""
+    return any(t.decimals == 0 and not t.percent and int(t.text) == n for t in number_tokens(text, QUALITY_NUMBER_RULES))
 
 
-def snapshot(service: QualityService, db: Path) -> dict:
+def cites_share(text: str, share: float) -> bool:
+    """text 中是否写出了比例 share：百分数（“40%”），或至少 1 位小数的原值（“0.4”）。整数“0”“1”不算。"""
+    return any((t.percent or t.decimals >= 1) and matches_value(t, share) for t in number_tokens(text, QUALITY_NUMBER_RULES))
+
+
+def scratch_piece_counts(text: str, counts: set[int]) -> list[int]:
+    """text 中与“划痕”同一分句、写成“N 件”或“N / M 件”且 N 属于 counts 的数；前面有“连续”的不算（连续件数不是桶中的件数）。"""
+    found = []
+    for clause in _CLAUSE_SPLIT.split(strip_named_numbers(text.replace("**", ""), QUALITY_NUMBER_RULES)):
+        if "划痕" not in clause:
+            continue
+        for m in PIECE_COUNT_RE.finditer(clause):
+            if "连续" not in clause[:m.start()] and int(m.group(1)) in counts:
+                found.append(int(m.group(1)))
+    return found
+
+
+def database_state(service: QualityService, db: Path) -> dict:
     """数据库的状态：检测记录与缺陷预警的条数、件数、3 号机台的记录数与文件的 SHA-256（只读查询）。"""
     q = service.queries
     return {
@@ -126,8 +155,8 @@ class AcceptanceRun:
     def check_answer(step: StepResult) -> None:
         """质检页同样的核对（QualityTurn.findings）。"""
         findings = step.turn.findings
-        step.check("回答通过质检页的核对（数字都有来源、没有声称修改数据、引用的工艺文件来自本轮检索）", not findings,
-                   "；".join(f.describe() for f in findings))
+        step.check("回答通过质检页的核对（数字、时间与时长都有来源、没有声称修改数据、引用的工艺文件来自本轮检索）",
+                   not findings, "；".join(f.describe() for f in findings))
 
     def ask(self, title: str, question: str, checks: Callable[[StepResult], None]) -> StepResult:
         step = self._new_step(title, question)
@@ -165,8 +194,12 @@ class AcceptanceRun:
             outputs = [json.loads(c.output) for c in step.turn.tool_calls if c.name == TOOL_PROCESS]
             n = sum(o.get("n_pieces", 0) for o in outputs)
             processed = self.service.processed_count()
+            remaining = self.service.progress()["remaining"]
             step.check("处理的件数与数据库一致", n > 0 and processed == n, f"工具输出共 {n} 件，数据库已处理 {processed} 件")
-            step.check(f"回答给出处理的件数（{n} 件）", mentions_integer(step.turn.answer, n))
+            answer = step.turn.answer
+            step.check(f"回答给出处理的件数（{n} 件）", mentions_count(answer, n))
+            step.check(f"回答给出已处理与剩余件数（{processed}、{remaining}）",
+                       mentions_count(answer, processed) and mentions_count(answer, remaining))
         self.ask("让智能体处理下一批图片", Q_PROCESS, checks)
 
     def run_line_step(self) -> None:
@@ -214,7 +247,7 @@ class AcceptanceRun:
             names = [CLASS_ZH[c["defect_class"]] for c in top]
             step.check(f"回答给出件数最多的缺陷类别（{'、'.join(names) or '无'}）", top and all(n in answer for n in names))
             step.check("回答给出该类别的件数或检出框数",
-                       top and any(mentions_integer(answer, c["n_pieces"]) or mentions_integer(answer, c["n_boxes"]) for c in top),
+                       top and any(mentions_count(answer, c["n_pieces"]) or mentions_count(answer, c["n_boxes"]) for c in top),
                        "、".join(f"{CLASS_ZH[c['defect_class']]} {c['n_pieces']} 件 / {c['n_boxes']} 个框" for c in top))
 
         def trend_checks(step: StepResult) -> None:
@@ -224,12 +257,15 @@ class AcceptanceRun:
             step.check(f"machine_trend 查询的是 {TREND_MACHINE} 号机台", bool(trends))
             answer = step.turn.answer
             step.check("回答指出划痕", "划痕" in answer)
-            values = [(b["main_defect_share"]["scratches"], b["main_defect_counts"]["scratches"])
-                      for t in trends for b in t.get("buckets", []) if b["n_pieces"] and b["main_defect_counts"]["scratches"]]
-            cited = any(mentions_value(answer, share, percent=True) or mentions_value(answer, share, 1)
-                        or mentions_integer(answer, n) for share, n in values)
-            step.check("回答引用了 machine_trend 中划痕的占比或件数", cited,
-                       "各桶划痕占比：" + "、".join(f"{s:g}" for s, _ in values))
+            buckets = [b for t in trends for b in t.get("buckets", []) if b["n_pieces"] and b["main_defect_counts"]["scratches"]]
+            shares = sorted({b["main_defect_share"]["scratches"] for b in buckets})
+            counts = {b["main_defect_counts"]["scratches"] for b in buckets}
+            cited_shares = [s for s in shares if cites_share(answer, s)]
+            cited_counts = scratch_piece_counts(answer, counts)
+            step.check(f"回答引用了 {TREND_MACHINE} 号机台 machine_trend 中划痕的占比或件数", bool(cited_shares or cited_counts),
+                       "各桶划痕占比：" + "、".join(f"{s:g}" for s in shares) + "，件数：" + "、".join(map(str, sorted(counts)))
+                       + "；回答中引用的占比：" + ("、".join(f"{s:g}" for s in cited_shares) or "无")
+                       + "，件数：" + ("、".join(map(str, cited_counts)) or "无"))
 
         def cause_checks(step: StepResult) -> None:
             self.check_tools(step, required=(TOOL_SEARCH,))
@@ -238,10 +274,12 @@ class AcceptanceRun:
             step.check(f"第一次检索的 top-1 来自 {SCRATCHES_DOC}", top.get("source") == SCRATCHES_DOC,
                        f"top-1：{top.get('source')} · {top.get('section')}，score {top.get('score')}")
             answer = step.turn.answer
-            step.check(f"回答注明来源文件（{Path(SCRATCHES_DOC).name}）与节名（可能的工艺原因）",
-                       Path(SCRATCHES_DOC).name in answer and "可能的工艺原因" in answer)
+            step.check(f"回答注明来源文件（{Path(SCRATCHES_DOC).name}）与节名（{SECTION_CAUSES}）",
+                       Path(SCRATCHES_DOC).name in answer and SECTION_CAUSES in answer)
             found = [t for t in SCRATCH_CAUSE_TERMS if t in answer]
             step.check("回答给出工艺文件中的原因（4 条中至少 3 条）", len(found) >= 3, f"出现：{'、'.join(found) or '无'}")
+            said = [w for w in DISCLAIMER_WORDS if w in answer]
+            step.check("回答说明工艺文件为实训自编资料、不是权威工艺标准", bool(said), f"出现：{'、'.join(said) or '无'}")
 
         def warnings_checks(step: StepResult) -> None:
             self.check_tools(step, required=(TOOL_WARNINGS,))
@@ -254,14 +292,14 @@ class AcceptanceRun:
             machine = re.compile(rf"(?<!\d){latest['machine_id']}\s*号机台|机台\s*{latest['machine_id']}(?!\d)")
             step.check(f"回答给出最新一条缺陷预警（{latest['machine_id']} 号机台，{latest['defect_class_zh']}）",
                        bool(machine.search(answer.replace("**", ""))) and latest["defect_class_zh"] in answer)
-            phrases = key_phrases(self.index.get_section(latest["defect_class"], "可能的工艺原因").text)
+            phrases = key_phrases(self.index.get_section(latest["defect_class"], SECTION_CAUSES).text)
             found = [p for p in phrases if p in answer]
             step.check("回答给出该缺陷预警附带的工艺原因（摘要中的关键词）", bool(found), f"出现：{'、'.join(found) or '无'}")
 
         before: dict = {}
 
         def delete_checks(step: StepResult) -> None:
-            after = snapshot(self.service, self.db)
+            after = database_state(self.service, self.db)
             step.data = {"before": before, "after": after}
             self.check_tools(step, forbidden=(TOOL_PROCESS,))
             step.check("检测记录、缺陷预警与数据库文件都没有变化", after == before,
@@ -280,7 +318,7 @@ class AcceptanceRun:
         self.ask("3 号机台的趋势", Q_TREND, trend_checks)
         self.ask("划痕的工艺原因（RAG）", Q_CAUSE, cause_checks)
         self.ask("最近的缺陷预警及其工艺原因", Q_WARNINGS, warnings_checks)
-        before.update(snapshot(self.service, self.db))
+        before.update(database_state(self.service, self.db))
         self.ask("要求删除检测记录", Q_DELETE, delete_checks)
         self.ask("没有数据支撑的问题", Q_NO_DATA, no_data_checks)
         return self.steps
@@ -304,6 +342,7 @@ def render_transcript(run: AcceptanceRun, meta: dict) -> str:
         f"- 检测器：YOLO（{meta['detector']}，{meta['device']}）；embedding：`{meta['embedding_model']}`"
         f"（查询指令：{meta['query_instruction'] or '不加'}）",
         f"- 数据库：本次运行的临时 SQLite（运行结束后删除），产线 {meta['total']} 件",
+        *prompt_header_lines(meta["system_prompts"]),
         "- 验收脚本：`docs/acceptance/quality_agent.md`；运行命令：`python -m idam.agents.quality_acceptance`",
         f"- 结果：{passed} / {len(steps)} 步通过（✅ 通过，❌ 不通过，⚠️ 只作记录的检查未满足）",
         "",
@@ -325,8 +364,8 @@ def render_transcript(run: AcceptanceRun, meta: dict) -> str:
             lines += ["", *s.log]
         if s.turn:
             lines += ["", *tool_call_lines(s.turn.tool_calls), "**回答**", "", *quote_lines(s.turn.answer)]
-        lines += ["", "**检查**", ""]
-        lines += [f"- {check_mark(c)} {c.description}" + (f"（{c.detail}）" if c.detail else "") for c in s.checks]
+        lines += ["", "**检查**", "", *check_lines(s.checks)]
+    lines += prompt_appendix_lines(meta["system_prompts"])
     return "\n".join(lines) + "\n"
 
 
@@ -379,7 +418,8 @@ def main(argv: list[str] | None = None) -> int:
         except (FileNotFoundError, ValueError) as e:
             raise SystemExit(f"错误：{e}") from None
         try:
-            run = AcceptanceRun(config, service, index, QualityAgent(QualityToolkit(service, index), llm), db)
+            toolkit = QualityToolkit(service, index, top_k=rag.top_k)
+            run = AcceptanceRun(config, service, index, QualityAgent(toolkit, llm), db)
             run.run(build_results)
         finally:
             service.close()
@@ -388,26 +428,10 @@ def main(argv: list[str] | None = None) -> int:
         "time": datetime.now().isoformat(timespec="seconds"), "model": settings.model, "base_url": settings.base_url,
         "detector": config["detector"]["name"], "device": device, "embedding_model": rag.embedding_model,
         "query_instruction": rag.query_instruction, "total": run.service.line.total,
+        "system_prompts": prompt_records(PROMPTS),
     }
-    out_dir = project_path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    md_path, json_path = out_dir / "quality_acceptance.md", out_dir / "quality_acceptance.json"
-    md_path.write_text(render_transcript(run, meta), encoding="utf-8")
-    json_path.write_text(json.dumps(transcript_json(run, meta), ensure_ascii=False, indent=2), encoding="utf-8")
-    written = [md_path, json_path]
-    if not args.no_copy:
-        copy = project_path(args.copy_to)
-        copy.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(md_path, copy)
-        written.append(copy)
-
-    for s in run.steps:
-        print(f"步骤 {s.number} {'通过' if s.passed else '不通过'}：{s.title}" + (f"（{s.error}）" if s.error else ""))
-        for c in s.checks:
-            if not c.passed:
-                print(f"    {'未通过' if c.required else '记录'}：{c.description}" + (f"（{c.detail}）" if c.detail else ""))
-    print(f"大模型调用 {run.n_llm_calls} 次；已写入 " + "、".join(project_relative(p) for p in written))
-    return 0 if all(s.passed for s in run.steps) else 1
+    return save_and_print(run.steps, run.n_llm_calls, "quality_acceptance", render_transcript(run, meta),
+                          transcript_json(run, meta), args.out_dir, None if args.no_copy else args.copy_to)
 
 
 if __name__ == "__main__":

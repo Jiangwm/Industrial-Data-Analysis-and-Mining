@@ -15,7 +15,13 @@
 它由质检服务检测产线的下一批图片，追加这一批的检测记录并按规则发出或延长缺陷预警，每次最多 MAX_BATCH 件。
 没有删除、修改、清空检测记录或缺陷预警的工具（WRITE_TOOLS 只有 process_next_batch，tests/agents/test_quality_tools.py 检查）。
 
+每轮的处理上限：交给智能体的 process_next_batch 工具（tools() 中的包装）在一轮问答（一个用户问题，由 begin_turn 开始）
+内最多调用 MAX_BATCH_CALLS_PER_TURN 次、共 MAX_PIECES_PER_TURN 件，超出时不处理、返回 {"error": ..., "turn_limit": ...}；
+同一轮的并行工具调用共用一个计数（加锁）。这样大模型在多个回合中反复或并行调用，也不能在一个问题内处理完整条产线。
+直接调用方法 process_next_batch（测试、脚本）不受这个上限限制。
+
 条数参数超出范围时截断到允许的范围（输出中注明），不报错；其他参数不合法时返回 {"error": "..."}，由智能体转告用户。
+search_process_docs 不填 k 时取 [rag] top_k（构造时给出），最多 MAX_K 块（idam.neu.rag.MAX_K）。
 """
 
 from collections.abc import Callable
@@ -23,10 +29,10 @@ import threading
 
 from pydantic import BaseModel, Field
 
-from idam.agents.diagnosis_payload import to_json
+from idam.agents.jsonutil import to_json
 from idam.neu.metadata import CLASS_NAMES, CLASS_ZH
 from idam.neu.quality import QualityService
-from idam.neu.rag import SECTIONS, EmbeddingUnavailable, IndexNotBuilt, ProcessDocIndex
+from idam.neu.rag import BUILD_HINT, MAX_K, SECTIONS, EmbeddingUnavailable, IndexNotBuilt, ProcessDocIndex, RagSettings
 
 TOOL_PROCESS = "process_next_batch"
 TOOL_COUNTS = "defect_counts"
@@ -41,10 +47,12 @@ READ_TOOLS = (*QUERY_TOOLS, TOOL_SEARCH)
 ALL_TOOLS = (*WRITE_TOOLS, *READ_TOOLS)
 
 MAX_BATCH = 16          # 每次最多处理的件数（4 个机台各 4 件）
+MAX_BATCH_CALLS_PER_TURN = 2              # 一轮问答中 process_next_batch 工具最多调用的次数
+MAX_PIECES_PER_TURN = 2 * MAX_BATCH       # 一轮问答中 process_next_batch 工具最多处理的件数
 MAX_TREND_BUCKETS = 12
 MAX_WARNINGS = 20
 MAX_RECORDS = 30
-MAX_SEARCH_K = 6
+DEFAULT_TOP_K = RagSettings().top_k       # 没有给出 [rag] top_k 时 search_process_docs 默认返回的块数
 DOCS_NOTE = ("工艺文件为工业数据分析与挖掘综合实训自编的教学材料，不是权威工艺标准；回答时注明 source（文件）与 section（节名）")
 
 
@@ -96,7 +104,7 @@ class SearchArgs(BaseModel):
     query: str = Field(..., description="检索的问题，如：划痕一般是什么原因造成的？")
     defect_class: str | None = Field(None, description=f"只在该缺陷类别的工艺文件中检索；{_CLASS}")
     section: str | None = Field(None, description=f"只检索这一节：{'、'.join(SECTIONS)}")
-    k: int = Field(3, description=f"返回的块数（1~{MAX_SEARCH_K}）")
+    k: int | None = Field(None, description=f"返回的块数（1~{MAX_K}）；不填时为配置的默认块数（[rag] top_k）")
 
 
 # ---------- 工具集 ----------
@@ -110,18 +118,35 @@ class QualityToolkit:
         index: 工艺文件索引；None 时 search_process_docs 返回错误说明。
         lock: process_next_batch 与界面共用的锁（Streamlit 中多个会话共用一个服务时，保证一批处理完再处理下一批）。
         max_batch: 每次最多处理的件数。
+        top_k: search_process_docs 不填 k 时返回的块数（[rag] top_k），1 ~ MAX_K。
+        max_calls_per_turn、max_pieces_per_turn: 一轮问答中 process_next_batch 工具最多调用的次数与处理的件数。
     """
 
     def __init__(self, service: QualityService, index: ProcessDocIndex | None = None, *,
-                 lock: "threading.Lock | None" = None, max_batch: int = MAX_BATCH):
+                 lock: "threading.Lock | None" = None, max_batch: int = MAX_BATCH, top_k: int = DEFAULT_TOP_K,
+                 max_calls_per_turn: int = MAX_BATCH_CALLS_PER_TURN, max_pieces_per_turn: int = MAX_PIECES_PER_TURN):
+        if not 1 <= top_k <= MAX_K:
+            raise ValueError(f"top_k 应在 1 ~ {MAX_K} 之间，实际为 {top_k}")
         self.service = service
         self.index = index
         self.lock = lock or threading.Lock()
         self.max_batch = max_batch
+        self.top_k = top_k
+        self.max_calls_per_turn = max_calls_per_turn
+        self.max_pieces_per_turn = max_pieces_per_turn
+        self._turn_lock = threading.Lock()
+        self._turn_calls = 0
+        self._turn_pieces = 0
 
     @property
     def queries(self):
         return self.service.queries
+
+    def begin_turn(self) -> None:
+        """开始一轮问答（一个用户问题）：重置 process_next_batch 工具的每轮计数。"""
+        with self._turn_lock:
+            self._turn_calls = 0
+            self._turn_pieces = 0
 
     @staticmethod
     def _call(build: Callable[[], dict], notes: list[str] | None = None) -> str:
@@ -138,20 +163,64 @@ class QualityToolkit:
 
     # ---------- 写入：处理下一批 ----------
 
+    def _batch_size(self, size: int | None, notes: list[str]) -> int:
+        n = self.service.settings.batch_size if size is None else _clamp(size, 1, self.max_batch, "size", notes)
+        return min(n, self.max_batch)
+
+    def _run_batch(self, n: int) -> tuple[dict, int]:
+        """处理 n 件，返回 (输出, 实际处理的件数)。"""
+        with self.lock:
+            result = self.service.process_next_batch(n)
+        out = result.to_dict()
+        if result.done and not result.pieces:
+            out["note"] = "模拟产线的全部件都已处理，没有新的图片"
+        return out, len(result.pieces)
+
     def process_next_batch(self, size: int | None = None) -> str:
+        """处理下一批（size 截断到 1 ~ max_batch，不填时为质检服务的每批件数）。不受每轮上限限制，见 tools()。"""
+        notes: list[str] = []
+        return self._call(lambda: self._run_batch(self._batch_size(size, notes))[0], notes)
+
+    def _process_within_turn(self, size: int | None = None) -> str:
+        """交给智能体的 process_next_batch：先按每轮上限预留件数，超出时不处理、返回错误说明；处理失败或产线剩余不足时
+        退回没有用到的件数（调用次数照计）。"""
         notes: list[str] = []
 
         def build() -> dict:
-            n = None if size is None else _clamp(size, 1, self.max_batch, "size", notes)
-            if n is None and self.service.settings.batch_size > self.max_batch:
-                n = self.max_batch
-            with self.lock:
-                result = self.service.process_next_batch(n)
-            out = result.to_dict()
-            if result.done and not result.pieces:
-                out["note"] = "模拟产线的全部件都已处理，没有新的图片"
+            n = self._batch_size(size, notes)
+            with self._turn_lock:
+                left = self.max_pieces_per_turn - self._turn_pieces
+                used = (self._turn_calls, self._turn_pieces)
+                limited = self._turn_calls >= self.max_calls_per_turn or left <= 0
+                if not limited:
+                    if n > left:
+                        notes.append(f"本轮还可处理 {left} 件（每轮最多 {self.max_pieces_per_turn} 件），已按 {left} 件处理")
+                        n = left
+                    self._turn_calls += 1
+                    self._turn_pieces += n
+            if limited:
+                return self._turn_limit_error(*used)
+            processed = 0
+            try:
+                out, processed = self._run_batch(n)
+            finally:
+                with self._turn_lock:
+                    self._turn_pieces -= n - processed
             return out
         return self._call(build, notes)
+
+    def _turn_limit_error(self, calls: int, pieces: int) -> dict:
+        """达到每轮上限时的输出：说明、本轮已用的次数与件数、处理进度。"""
+        with self.lock:
+            progress = self.service.progress()
+        return {
+            "error": (f"本轮（这一个问题）已调用 process_next_batch {calls} 次、处理 {pieces} 件，"
+                      f"达到每轮上限（每个问题最多调用 {self.max_calls_per_turn} 次、共 {self.max_pieces_per_turn} 件），"
+                      "这次没有处理。请把已处理的结果告诉用户；需要继续处理时，请用户再提一次。"),
+            "turn_limit": {"calls": calls, "pieces": pieces,
+                           "max_calls": self.max_calls_per_turn, "max_pieces": self.max_pieces_per_turn},
+            "processed": progress["processed"], "total": progress["total"], "remaining": progress["remaining"],
+        }
 
     # ---------- 只读查询 ----------
 
@@ -187,13 +256,13 @@ class QualityToolkit:
         return self._call(build)
 
     def search_process_docs(self, query: str, defect_class: str | None = None, section: str | None = None,
-                            k: int = 3) -> str:
+                            k: int | None = None) -> str:
         notes: list[str] = []
 
         def build() -> dict:
             if self.index is None:
-                raise IndexNotBuilt("没有配置工艺文件索引，请先运行 python -m idam.neu.rag build")
-            n = _clamp(k, 1, MAX_SEARCH_K, "k", notes)
+                raise IndexNotBuilt(f"没有配置工艺文件索引，{BUILD_HINT}")
+            n = self.top_k if k is None else _clamp(k, 1, MAX_K, "k", notes)
             hits = self.index.search(query, k=n, defect_class=defect_class, section=section)
             return {"query": query, "defect_class": defect_class, "section": section, "k": n,
                     "results": [h.to_dict() for h in hits], "note": DOCS_NOTE}
@@ -207,12 +276,13 @@ class QualityToolkit:
 
         return [
             StructuredTool.from_function(
-                self.process_next_batch, name=TOOL_PROCESS, args_schema=BatchArgs,
+                self._process_within_turn, name=TOOL_PROCESS, args_schema=BatchArgs,
                 description=(
                     "处理模拟产线的下一批图片：质检服务用 YOLO 检测下一批件（按时间顺序，每次最多 "
                     f"{self.max_batch} 件），追加检测记录并按规则发出缺陷预警。这是唯一会写入数据的工具，只在用户明确要求"
-                    "处理（生产、检测）下一批图片时调用；它不能修改或删除已有的检测记录。返回每件的主缺陷、新发出与延长的"
-                    "缺陷预警（含关联工艺原因摘要）以及已处理、总件数与剩余件数。"
+                    "处理（生产、检测）下一批图片时调用；它不能修改或删除已有的检测记录。每个问题内最多调用 "
+                    f"{self.max_calls_per_turn} 次、共 {self.max_pieces_per_turn} 件，超出时返回 error、不处理。"
+                    "返回每件的主缺陷、新发出与延长的缺陷预警（含关联工艺原因摘要）以及已处理、总件数与剩余件数。"
                 ),
             ),
             StructuredTool.from_function(
@@ -255,7 +325,7 @@ class QualityToolkit:
                 description=(
                     "只读：检索工艺文件（每个缺陷类别一份，分为缺陷描述与外观、可能的工艺原因、检查要点、处置措施、预防措施"
                     "5 节），按相似度返回最相关的几块：来源文件 source、缺陷类别、节名 section、相似度 score 与正文 text。"
-                    "回答工艺原因、检查与处置措施前调用。"
+                    f"不填 k 时返回 {self.top_k} 块。回答工艺原因、检查与处置措施前调用。"
                 ),
             ),
         ]

@@ -129,7 +129,7 @@ def test_ingestion_is_idempotent(tmp_path, fake_embedder):
     other = type(fake_embedder)("other-hash", dim=32)                            # 换 embedding 模型：重建 collection
     rebuilt = ProcessDocIndex(tmp_path / "chroma", embedder=other).build(chunks)
     assert rebuilt["recreated"] and rebuilt["n_chunks"] == 30 and rebuilt["dimension"] == 32
-    with pytest.raises(ValueError, match="重新运行"):                             # 旧模型不能再检索新索引
+    with pytest.raises(ValueError, match="重建索引"):                             # 旧模型不能再检索新索引
         index.search("划痕", k=3)
 
 

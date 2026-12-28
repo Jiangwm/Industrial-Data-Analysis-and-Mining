@@ -9,7 +9,6 @@ YOLO 检测器、工艺文件索引（含 embedding 模型）与质检服务用 
 YOLO 有 GPU 时在 GPU 上推理，否则用 CPU。
 """
 
-import json
 from pathlib import Path
 import sys
 import threading
@@ -20,20 +19,22 @@ if str(ROOT) not in sys.path:  # 从任意目录启动时也能导入 idam
 
 import streamlit as st
 
+from idam.agents.chat_ui import ask_agent, question_input, show_turn
 from idam.agents.quality_agent import SUGGESTED_QUESTIONS, QualityAgent, QualityTurn
-from idam.agents.quality_tools import QualityToolkit
+from idam.agents.quality_tools import TOOL_PROCESS, QualityToolkit
 from idam.agents.quality_ui import machine_defect_figure, trend_figure, warning_rows
 from idam.config import load_config, project_relative
 from idam.llm import LLMConfigError, create_chat_model, load_llm_settings, missing_key_message
 from idam.neu.quality import QualityService, QualitySettings
 from idam.neu.quality import cli as quality_cli
 from idam.neu.quality.service import DEFAULT_CONFIG
-from idam.neu.rag import EmbeddingUnavailable, ProcessDocIndex
+from idam.neu.rag import BUILD_HINT, EmbeddingUnavailable, ProcessDocIndex, RagSettings
 
 APP_DB = "results/neu/quality/app.db"
 NO_KEY_MESSAGE = missing_key_message("处理图片、机台缺陷看板和缺陷预警列表照常可用，对话区不可用。", restart=True)
 FINDINGS_HINT = "自动核对发现下列内容在本轮工具结果中找不到来源，或与只读规则、工艺文件的引用不符，请以看板与工具结果为准："
-RAG_HINT = "请先运行 python -m idam.neu.rag build（第一次运行会下载 embedding 模型），然后重启应用。"
+RAG_HINT = f"{BUILD_HINT}（第一次运行会下载 embedding 模型），然后重启应用。"
+PROCESS_HINT = "出错的这一批没有写入。请检查 YOLO 权重与页面数据库后重试，必要时清空页面数据库。"
 
 st.set_page_config(page_title="质检智能体", page_icon="🔍", layout="wide")
 
@@ -164,8 +165,8 @@ def process(n_batches: int | None) -> None:
                 new_warnings += [w.to_dict() for w in result.new_warnings]
                 n_pieces += len(result.pieces)
                 n_batches = None if n_batches is None else n_batches - 1
-    except Exception as e:  # noqa: BLE001 检测器或数据库出错：出错的这一批不写入
-        state.qc_error = f"处理失败（{type(e).__name__}）：{e}"
+    except Exception as e:  # noqa: BLE001 检测器或数据库出错：出错的这一批不写入；只显示异常类型，与对话区一致
+        state.qc_error = f"处理失败（{type(e).__name__}）。{PROCESS_HINT}"
     state.qc_last_batch = {"n_pieces": n_pieces, "new_warnings": new_warnings}
 
 
@@ -230,26 +231,14 @@ else:
 # ---------- 对话 ----------
 
 
-def show_turn(turn: QualityTurn) -> None:
-    with st.chat_message("user"):
-        st.markdown(turn.question)
-        st.caption(f"提问时已处理 {turn.processed} 件")
-    with st.chat_message("assistant"):
-        st.markdown(turn.answer or "（没有回答）")
-        if turn.findings:
-            st.warning(FINDINGS_HINT + "\n\n" + "\n".join(f"- {f.describe()}" for f in turn.findings))
-        if turn.tool_calls:
-            with st.expander(f"工具调用 {len(turn.tool_calls)} 次：{'、'.join(turn.tool_names)}"):
-                for call in turn.tool_calls:
-                    st.markdown(f"`{call.name}({json.dumps(call.args, ensure_ascii=False)})`")
-                    st.json(call.output, expanded=False)
-        else:
-            st.caption("本轮没有调用工具")
+def show(turn: QualityTurn) -> None:
+    show_turn(turn, f"提问时已处理 {turn.processed} 件", FINDINGS_HINT)
 
 
 def get_agent() -> QualityAgent:
     if "qc_agent" not in state:
-        state.qc_agent = QualityAgent(QualityToolkit(service, index, lock=lock), get_llm())
+        top_k = RagSettings.from_config(get_config().get("rag", {})).top_k
+        state.qc_agent = QualityAgent(QualityToolkit(service, index, lock=lock, top_k=top_k), get_llm())
     return state.qc_agent
 
 
@@ -261,27 +250,13 @@ if not llm_ready:
     st.caption("对话需要大模型 API key（见页面顶部的提示）。")
 
 for past in state.qc_turns:
-    show_turn(past)
+    show(past)
 
-suggested = None
-for col, question in zip(st.columns(len(SUGGESTED_QUESTIONS)), SUGGESTED_QUESTIONS):
-    if col.button(question, key=f"qc_suggest_{question}", disabled=not llm_ready, width="stretch"):
-        suggested = question
-typed = st.chat_input("向质检智能体提问，如：最近哪种缺陷最多？", key="qc_chat", disabled=not llm_ready)
-question = typed or suggested
-if question and llm_ready:
-    try:
-        agent = get_agent()
-    except LLMConfigError as e:
-        st.error(str(e))
-    else:
-        try:
-            with st.spinner("质检智能体正在调用工具……"):
-                turn = agent.ask(question)
-        except Exception as e:  # noqa: BLE001 只显示异常类型：异常信息可能含接口返回的内容
-            st.error(f"大模型调用失败（{type(e).__name__}），请检查网络与 .env 配置后重试。")
-        else:
-            state.qc_turns.append(turn)
-            if any(c.name == "process_next_batch" for c in turn.tool_calls):
-                st.rerun()   # 智能体处理了新的图片：重绘整页，看板与缺陷预警随之更新
-            show_turn(turn)
+question = question_input("qc", SUGGESTED_QUESTIONS, "向质检智能体提问，如：最近哪种缺陷最多？", llm_ready)
+if question:
+    turn = ask_agent(get_agent, question, "质检智能体正在调用工具……")
+    if turn is not None:
+        state.qc_turns.append(turn)
+        if TOOL_PROCESS in turn.tool_names:
+            st.rerun()   # 智能体处理了新的图片：重绘整页，看板与缺陷预警随之更新
+        show(turn)

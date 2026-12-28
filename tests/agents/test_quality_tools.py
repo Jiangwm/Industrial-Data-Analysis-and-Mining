@@ -1,9 +1,10 @@
 """质检智能体的工具（QualityToolkit）：桩检测器 + 手工产线 + 内存或临时文件 SQLite + 假 embedding 的工艺文件索引。
 
 检查工具返回严格合法的 JSON、数字等于质检服务的查询结果；工具集只有 process_next_batch 一个写入数据的工具；
-调用每个查询工具（含 SQL 样式的参数）后数据库不变。
+交给智能体的 process_next_batch 每轮有调用次数与件数的上限；调用每个查询工具（含 SQL 样式的参数）后数据库不变。
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import inspect
 import json
@@ -11,9 +12,10 @@ import json
 import pytest
 from sqlalchemy import func, select
 
-from idam.agents.diagnosis_payload import to_json
+from idam.agents.jsonutil import to_json
 from idam.agents.quality_tools import (
     ALL_TOOLS,
+    MAX_BATCH,
     MAX_RECORDS,
     QUERY_TOOLS,
     READ_TOOLS,
@@ -23,7 +25,7 @@ from idam.agents.quality_tools import (
     QualityToolkit,
 )
 from idam.neu.quality import DefectWarning, InspectionRecord
-from idam.neu.rag import ProcessDocIndex
+from idam.neu.rag import MAX_K, ProcessDocIndex
 
 QUALITY_TOTAL = 20
 
@@ -41,9 +43,14 @@ def same(tool_output: str, direct) -> bool:
 
 
 def table_counts(service) -> tuple[int, int]:
-    with service._engine.connect() as conn:
-        return (conn.execute(select(func.count()).select_from(InspectionRecord)).scalar_one(),
-                conn.execute(select(func.count()).select_from(DefectWarning)).scalar_one())
+    """两张表的行数，经服务公开的只读连接（SqliteDatabase.readonly_engine）查询。"""
+    engine = service.database.readonly_engine()
+    try:
+        with engine.connect() as conn:
+            return (conn.execute(select(func.count()).select_from(InspectionRecord)).scalar_one(),
+                    conn.execute(select(func.count()).select_from(DefectWarning)).scalar_one())
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture
@@ -98,6 +105,15 @@ def test_search_tool_returns_sources_and_sections(toolkit, process_index):
     assert {r["section"] for r in sections} == {"可能的工艺原因"}
 
 
+def test_search_default_k_comes_from_the_config_and_is_capped_by_the_index(make_quality_service, process_index):
+    toolkit = QualityToolkit(make_quality_service(), process_index, top_k=2)      # [rag] top_k = 2
+    assert len(strict(toolkit.search_process_docs("划痕"))["results"]) == 2
+    many = strict(toolkit.search_process_docs("划痕", k=50))
+    assert many["k"] == MAX_K and len(many["results"]) == MAX_K and f"k = 50 超出 1 ~ {MAX_K}" in many["limit_notes"][0]
+    with pytest.raises(ValueError, match="top_k"):
+        QualityToolkit(make_quality_service(), process_index, top_k=MAX_K + 1)
+
+
 def test_limits_are_clamped_and_errors_are_json(make_quality_service, process_index, tmp_path):
     toolkit = QualityToolkit(make_quality_service(batch_size=4), process_index, max_batch=6)
     big = strict(toolkit.process_next_batch(size=100))
@@ -126,6 +142,33 @@ def test_limits_are_clamped_and_errors_are_json(make_quality_service, process_in
     assert "rag build" in strict(unbuilt.search_process_docs("划痕"))["error"]
 
 
+def test_the_agent_tool_processes_at_most_two_batches_per_turn(make_quality_service, process_index):
+    service = make_quality_service(batch_size=4)
+    toolkit = QualityToolkit(service, process_index)
+    process = {t.name: t for t in toolkit.tools()}[TOOL_PROCESS]          # 交给智能体的工具（带每轮上限）
+    toolkit.begin_turn()
+    assert strict(process.invoke({}))["n_pieces"] == 4
+    assert strict(process.invoke({"size": 16}))["n_pieces"] == 16
+    third = strict(process.invoke({}))                                     # 第 3 次：不处理
+    assert "每轮上限" in third["error"] and third["turn_limit"] == {"calls": 2, "pieces": 20, "max_calls": 2, "max_pieces": 32}
+    assert third["processed"] == service.processed_count() == 20 and third["remaining"] == 0
+    toolkit.begin_turn()                                                   # 下一个问题：计数重置
+    assert strict(process.invoke({}))["n_pieces"] == 0                     # 产线已处理完（没有超出上限）
+
+    # 件数上限：同一轮中第二次只能再处理剩下的件数；并行调用共用一个计数
+    service = make_quality_service(batch_size=4)
+    toolkit = QualityToolkit(service, process_index, max_batch=MAX_BATCH, max_calls_per_turn=3, max_pieces_per_turn=6)
+    process = {t.name: t for t in toolkit.tools()}[TOOL_PROCESS]
+    toolkit.begin_turn()
+    with ThreadPoolExecutor(4) as pool:
+        outputs = [strict(o) for o in pool.map(lambda _: process.invoke({"size": 4}), range(4))]
+    assert sum(o.get("n_pieces", 0) for o in outputs) == 6 == service.processed_count()
+    assert sum("error" in o for o in outputs) >= 1
+    assert any("本轮还可处理 2 件" in note for o in outputs for note in o.get("limit_notes", []))
+    # 直接调用方法（测试、脚本）不受每轮上限限制
+    assert strict(toolkit.process_next_batch(size=4))["n_pieces"] == 4 and service.processed_count() == 10
+
+
 def test_toolset_exposes_no_modifying_operation(toolkit):
     tools = toolkit.tools()
     assert [t.name for t in tools] == list(ALL_TOOLS)
@@ -137,9 +180,10 @@ def test_toolset_exposes_no_modifying_operation(toolkit):
         if tool.name in READ_TOOLS:
             assert tool.description.startswith("只读"), tool.name
     assert set(tools[ALL_TOOLS.index(TOOL_SEARCH)].args) == {"query", "defect_class", "section", "k"}
-    # 工具集的公开方法只有 7 个工具、tools() 与 queries（只读查询层），没有删改数据的方法
+    # 工具集的公开方法只有 7 个工具、tools()、begin_turn()（开始一轮问答，重置每轮的处理计数）与 queries（只读查询层），
+    # 没有删改数据的方法
     public = {name for name, _ in inspect.getmembers(QualityToolkit) if not name.startswith("_")}
-    assert public == set(ALL_TOOLS) | {"tools", "queries"}
+    assert public == set(ALL_TOOLS) | {"tools", "begin_turn", "queries"}
 
 
 def test_query_tools_do_not_change_the_data(make_quality_service, process_index, tmp_path):

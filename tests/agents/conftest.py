@@ -1,6 +1,9 @@
-"""智能体测试用的假诊断服务、质检服务（桩检测器 + 手工产线 + 内存或临时文件 SQLite）与清空的大模型配置环境。
-不读取数据集、不加载模型、不调用大模型。"""
+"""智能体测试用的假诊断服务、质检服务（桩检测器 + 手工产线 + 内存或临时文件 SQLite）、按脚本回复的假大模型、
+清空的大模型配置环境与 Streamlit 缓存。不读取数据集、不加载模型、不调用大模型。"""
 
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 import numpy as np
 import pandas as pd
 import pytest
@@ -133,6 +136,55 @@ def clean_llm_env(monkeypatch, tmp_path):
     dotenv = tmp_path / ".env"
     monkeypatch.setenv(ENV_DOTENV, str(dotenv))
     return dotenv
+
+
+@pytest.fixture
+def clear_caches():
+    """页面测试前后清空 Streamlit 的 cache_resource 与 cache_data（页面用它们缓存服务与配置）。"""
+    import streamlit as st
+
+    st.cache_resource.clear()
+    st.cache_data.clear()
+    yield
+    st.cache_resource.clear()
+    st.cache_data.clear()
+
+
+# ---------- 按脚本回复的假大模型 ----------
+
+
+class ScriptedChatModel(BaseChatModel):
+    """依次返回 replies 中的消息，并记录每次收到的消息。"""
+
+    replies: list
+    received: list = []
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.received.append(list(messages))
+        return ChatResult(generations=[ChatGeneration(message=self.replies.pop(0))])
+
+
+def _tool_call(name: str, args: dict, call_id: str) -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
+
+
+@pytest.fixture
+def scripted_llm():
+    """假大模型的工厂：scripted_llm(replies) → ScriptedChatModel，依次返回 replies，received 记录每次收到的消息。"""
+    return lambda replies: ScriptedChatModel(replies=list(replies), received=[])
+
+
+@pytest.fixture
+def tool_call():
+    """只含一个工具调用的 AIMessage：tool_call(name, args, call_id)。"""
+    return _tool_call
 
 
 # ---------- 质检服务 ----------

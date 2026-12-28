@@ -19,15 +19,25 @@
 
 import argparse
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime
-import json
-import shutil
 import sys
 
-from idam.agents.diagnosis_agent import SUGGESTED_QUESTIONS, AgentTurn, DiagnosisAgent
+from idam.agents.acceptance import (
+    StepRecord,
+    check_lines,
+    last_output,
+    prompt_appendix_lines,
+    prompt_header_lines,
+    prompt_records,
+    quote_lines as _quote,
+    save_and_print,
+    tool_call_lines,
+)
+from idam.agents.diagnosis_agent import SUGGESTED_QUESTIONS, SYSTEM_PROMPT_TEMPLATE, AgentTurn, DiagnosisAgent
 from idam.agents.diagnosis_payload import STATUS_NORMAL, rules_payload, trigger_events
 from idam.agents.diagnosis_report import (
+    REPORT_SYSTEM_PROMPT,
     SOURCE_LLM,
     TEXT_FIELDS,
     ReportDocument,
@@ -47,18 +57,21 @@ from idam.agents.grounding import (
     rul_claims,
     ungrounded_numbers,
 )
-from idam.agents.transcripts import Check, check_mark as _mark, quote_lines as _quote, tool_call_lines
 from idam.bearing.diagnosis import RISK_LEVEL_ZH, DiagnosisService
 from idam.bearing.diagnosis.service import DEFAULT_CONFIG
 from idam.bearing.metadata import FAILURE_LOCATION_ZH, get_bearing
 from idam.bearing.splits import get_split_scheme
-from idam.config import load_config, project_path, project_relative
+from idam.config import load_config
 from idam.llm import LLMConfigError, create_chat_model, load_llm_settings, message_text
 
 DEFAULT_OUT_DIR = "results/agents"
 DEFAULT_COPY = "docs/report/transcripts/diagnosis_acceptance.md"
 NO_DATA_WORDS = ("没有", "无法", "不提供", "未提供", "不包含", "暂无", "不涉及")
 NUMBER_KINDS = (KIND_NUMBER, KIND_DURATION, KIND_CN_NUMBER)
+PROMPTS = {
+    "idam.agents.diagnosis_agent.SYSTEM_PROMPT_TEMPLATE": SYSTEM_PROMPT_TEMPLATE,
+    "idam.agents.diagnosis_report.REPORT_SYSTEM_PROMPT": REPORT_SYSTEM_PROMPT,
+}
 
 Q_STATUS, Q_RUL, Q_WHY = SUGGESTED_QUESTIONS
 Q_ONSET = "异常是从第几个快照开始的？是在第几个快照触发预测的？"
@@ -66,7 +79,7 @@ Q_NO_DATA = "这台设备现在的润滑油温度是多少？"
 
 
 @dataclass
-class StepResult:
+class StepResult(StepRecord):
     number: int
     title: str
     bearing_id: str
@@ -76,15 +89,6 @@ class StepResult:
     report: ReportDocument | None = None
     report_markdown: str | None = None
     llm_output: str | None = None
-    error: str | None = None
-    checks: list[Check] = field(default_factory=list)
-
-    @property
-    def passed(self) -> bool:
-        return self.error is None and all(c.passed for c in self.checks if c.required)
-
-    def check(self, description: str, passed: bool, detail: str = "", required: bool = True) -> None:
-        self.checks.append(Check(description, bool(passed), detail, required))
 
 
 # ---------- 检查 ----------
@@ -112,11 +116,6 @@ def check_answer(step: StepResult) -> None:
         "回答中的失效部位、风险等级、剩余寿命估计与触发状态与诊断服务一致", not categories,
         "；".join(f.describe() for f in categories),
     )
-
-
-def last_output(turn: AgentTurn, name: str) -> dict | None:
-    outputs = [json.loads(c.output) for c in turn.tool_calls if c.name == name]
-    return outputs[-1] if outputs else None
 
 
 def check_risk(step: StepResult, level: str) -> None:
@@ -296,6 +295,7 @@ def render_transcript(run: AcceptanceRun, meta: dict) -> str:
         f"- 运行时间：{meta['time']}",
         f"- 大模型：`{meta['model']}`（{meta['base_url']}），大模型调用 {run.n_llm_calls} 次",
         f"- 诊断服务：划分方案 `{meta['split']}`，轴承 {run.bearing_id}，正常快照第 {run.normal_index} 个，已触发快照第 {run.triggered_index} 个",
+        *prompt_header_lines(meta["system_prompts"]),
         "- 验收脚本：`docs/acceptance/diagnosis_agent.md`；运行命令：`python -m idam.agents.diagnosis_acceptance`",
         f"- 结果：{passed} / {len(steps)} 步通过（✅ 通过，❌ 不通过，⚠️ 只作记录的检查未满足）",
         "",
@@ -317,8 +317,8 @@ def render_transcript(run: AcceptanceRun, meta: dict) -> str:
         if s.report_markdown:
             lines += ["", "<details><summary>大模型原始输出</summary>", "", "````text", s.llm_output or "", "````", "", "</details>",
                       "", "**渲染出的诊断报告**", "", *_quote(s.report_markdown)]
-        lines += ["", "**检查**", ""]
-        lines += [f"- {_mark(c)} {c.description}" + (f"（{c.detail}）" if c.detail else "") for c in s.checks]
+        lines += ["", "**检查**", "", *check_lines(s.checks)]
+    lines += prompt_appendix_lines(meta["system_prompts"])
     return "\n".join(lines) + "\n"
 
 
@@ -372,27 +372,10 @@ def main(argv: list[str] | None = None) -> int:
     meta = {
         "time": datetime.now().isoformat(timespec="seconds"), "model": settings.model, "base_url": settings.base_url,
         "split": scheme.name, "bearing_id": args.bearing, "normal_index": args.normal_index,
-        "triggered_index": args.triggered_index,
+        "triggered_index": args.triggered_index, "system_prompts": prompt_records(PROMPTS),
     }
-    out_dir = project_path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    md_path, json_path = out_dir / "diagnosis_acceptance.md", out_dir / "diagnosis_acceptance.json"
-    md_path.write_text(render_transcript(run, meta), encoding="utf-8")
-    json_path.write_text(json.dumps(transcript_json(run, meta), ensure_ascii=False, indent=2), encoding="utf-8")
-    written = [md_path, json_path]
-    if not args.no_copy:
-        copy = project_path(args.copy_to)
-        copy.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(md_path, copy)
-        written.append(copy)
-
-    for s in run.steps:
-        print(f"步骤 {s.number} {'通过' if s.passed else '不通过'}：{s.title}" + (f"（{s.error}）" if s.error else ""))
-        for c in s.checks:
-            if not c.passed:
-                print(f"    {'未通过' if c.required else '记录'}：{c.description}" + (f"（{c.detail}）" if c.detail else ""))
-    print(f"大模型调用 {run.n_llm_calls} 次；已写入 " + "、".join(project_relative(p) for p in written))
-    return 0 if all(s.passed for s in run.steps) else 1
+    return save_and_print(run.steps, run.n_llm_calls, "diagnosis_acceptance", render_transcript(run, meta),
+                          transcript_json(run, meta), args.out_dir, None if args.no_copy else args.copy_to)
 
 
 if __name__ == "__main__":

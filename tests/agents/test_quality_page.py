@@ -6,6 +6,8 @@
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from idam.agents.grounding import Finding
+from idam.agents.quality_agent import QualityTurn
 from idam.config import PROJECT_ROOT
 from idam.neu.quality import QualityService
 from idam.neu.quality import cli as quality_cli
@@ -13,17 +15,6 @@ from idam.neu.rag import ProcessDocIndex
 
 PAGE = PROJECT_ROOT / "app" / "pages" / "2_质检.py"
 HOME = PROJECT_ROOT / "app" / "Home.py"
-
-
-@pytest.fixture
-def clear_caches():
-    import streamlit as st
-
-    st.cache_resource.clear()
-    st.cache_data.clear()
-    yield
-    st.cache_resource.clear()
-    st.cache_data.clear()
 
 
 @pytest.fixture
@@ -100,6 +91,18 @@ def test_warnings_without_an_index_have_no_cause_summary(patched, fake_embedder,
     at.button(key="qc_all").click().run()
     assert not at.exception
     assert set(at.dataframe[0].value["关联工艺原因摘要"]) == {"（无）"}
+
+
+def test_past_turns_show_the_progress_and_findings(patched):
+    finding = Finding("number", "没有来源的数字", ("17",))
+    turn = QualityTurn("最近有几条缺陷预警？", 8, "共 17 条缺陷预警。", [], [finding])
+    at = AppTest.from_file(str(PAGE), default_timeout=60)
+    at.session_state["qc_turns"] = [turn]
+    at.run()
+    assert not at.exception and len(at.chat_message) == 2
+    assert any("提问时已处理 8 件" in c.value for c in at.caption)
+    assert any("找不到来源" in w.value and "没有来源的数字：17" in w.value for w in at.warning)
+    assert any("共 17 条缺陷预警。" in m.value for m in at.markdown)   # 回答照常显示
 
 
 def test_home_page_links_both_pages(clean_llm_env, clear_caches):

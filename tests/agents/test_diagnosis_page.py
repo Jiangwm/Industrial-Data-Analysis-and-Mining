@@ -16,17 +16,6 @@ HOME = PROJECT_ROOT / "app" / "Home.py"
 
 
 @pytest.fixture
-def clear_caches():
-    import streamlit as st
-
-    st.cache_resource.clear()
-    st.cache_data.clear()
-    yield
-    st.cache_resource.clear()
-    st.cache_data.clear()
-
-
-@pytest.fixture
 def page(fake_service, clean_llm_env, clear_caches, monkeypatch):
     monkeypatch.setattr(DiagnosisService, "from_config", classmethod(lambda cls, *args, **kwargs: fake_service))
     return AppTest.from_file(str(PAGE), default_timeout=60)

@@ -29,6 +29,7 @@ from idam.neu.rag.documents import (
 )
 from idam.neu.rag.store import (
     BGE_ZH_QUERY_INSTRUCTION,
+    BUILD_HINT,
     MAX_K,
     Embedder,
     EmbeddingUnavailable,
@@ -44,6 +45,6 @@ __all__ = [
     "SECTION_ACTIONS", "SECTION_CAUSES", "SECTION_CHECKS", "SECTION_DESCRIPTION", "SECTION_PREVENTION", "SECTIONS",
     "Chunk", "ProcessDoc", "Section", "chunk_doc", "chunk_docs", "key_phrases", "load_chunks", "load_process_docs",
     "parse_process_doc", "summarize_causes",
-    "BGE_ZH_QUERY_INSTRUCTION", "MAX_K", "Embedder", "EmbeddingUnavailable", "IndexNotBuilt", "ProcessDocIndex",
+    "BGE_ZH_QUERY_INSTRUCTION", "BUILD_HINT", "MAX_K", "Embedder", "EmbeddingUnavailable", "IndexNotBuilt", "ProcessDocIndex",
     "RagSettings", "RetrievedChunk", "SentenceTransformerEmbedder", "default_embedder",
 ]

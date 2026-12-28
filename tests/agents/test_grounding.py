@@ -13,6 +13,7 @@ from idam.agents.grounding import (
     KIND_RISK,
     KIND_RUL,
     KIND_STATUS,
+    KIND_TIME,
     Facts,
     category_findings,
     check_text,
@@ -166,3 +167,16 @@ def test_number_rules_can_be_extended_without_changing_the_default():
     assert kinds(number_findings("约 2 小时", source)) == {KIND_DURATION}
     assert kinds(number_findings("约两小时", source, rules)) == {KIND_CN_NUMBER}   # 汉字数量仍然拒绝
     assert DEFAULT_RULES.check_durations and "share" not in DEFAULT_RULES.fraction_key_parts
+
+
+def test_timestamp_and_sourced_duration_rules_are_opt_in():
+    """质检智能体打开的两项：时间戳整体核对、时长须有来源。默认规则（诊断智能体）都关闭，extend 保留其他设置。"""
+    rules = DEFAULT_RULES.extend(timestamps=True, minute_key_parts=("minute",))
+    assert rules.ignored == DEFAULT_RULES.ignored and rules.check_durations and rules.check_chinese_numbers
+    assert not DEFAULT_RULES.timestamps and DEFAULT_RULES.minute_key_parts is None
+    source = ['{"time": "2026-12-28 08:30:00", "bucket_minutes": 10}', "过去 2 小时"]
+    assert number_findings("08:30 之后每 10 分钟", source, rules) == []
+    assert kinds(number_findings("30 件，08:31", source, rules)) == {KIND_NUMBER, KIND_TIME}   # 30 只出现在时间戳中
+    assert number_findings("30 件，08:30", source) == []                                       # 默认规则：照旧算来源
+    assert kinds(number_findings("过去 2 小时、3 天", source, rules)) == {KIND_NUMBER, KIND_DURATION}
+    assert [f.items for f in number_findings("过去 2 小时、3 天", source, rules) if f.kind == KIND_DURATION] == [("3 天",)]

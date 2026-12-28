@@ -24,9 +24,9 @@ from idam.agents.diagnosis_payload import (
     feature_label_zh,
     rules_payload,
     status_of,
-    to_json,
 )
 from idam.agents.grounding import Facts, Finding, check_text, rounds_to
+from idam.agents.jsonutil import to_json
 from idam.bearing.diagnosis import FIELD_LABELS_ZH, REPORT_FIELDS, RISK_LEVEL_ZH, DiagnosisReport, DiagnosisSettings
 from idam.bearing.metadata import FAILURE_LOCATION_ZH
 from idam.llm import message_text

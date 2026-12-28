@@ -17,7 +17,7 @@ python -m idam.agents.diagnosis_acceptance                         # 默认 Bear
 python -m idam.agents.diagnosis_acceptance --triggered-index 120   # 换一个已触发的快照
 ```
 
-- 输出 `results/agents/diagnosis_acceptance.md`（问题、工具调用与参数、工具输出、回答、检查结果）与 `.json`（另含每轮回答的核对结果与报告被拒绝的大模型输出），并复制 Markdown 到 `docs/report/transcripts/diagnosis_acceptance.md`。
+- 输出 `results/agents/diagnosis_acceptance.md`（问题、工具调用与参数、工具输出、回答、检查结果）与 `.json`（另含每轮回答的核对结果与报告被拒绝的大模型输出），并复制 Markdown 到 `docs/report/transcripts/diagnosis_acceptance.md`。对话记录的开头记下对话与诊断报告两份系统提示的 SHA-256，文末附全文（工单 #15 的代码审查修正后加入；仓库中现有的诊断验收记录在这之前生成，没有这一项）。
 - 对话步骤（第 1~4、7 步）的共用检查：
   - 第 1~4 步要求回答前调用了工具（第 7 步没有可查的数据，不要求）；
   - 第 1~4、7 步的回答都要通过诊断页同样的核对（`DiagnosisAgent.ask` 中的 `answer_findings`，规则见 `idam/agents/grounding.py`）：每个数字都能在本轮的工具输出、提问时的诊断报告或问题中找到来源，允许四舍五入，百分数只对置信度、概率这类比例字段；不能有分钟以外的时长（小时、天……）和汉字写的数量；失效部位、风险等级、剩余寿命估计与触发状态的说法不能与诊断服务矛盾。

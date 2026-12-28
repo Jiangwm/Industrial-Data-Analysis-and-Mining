@@ -25,12 +25,19 @@
 这些是关键词规则，不理解句子：时间状语（“此前设备运行正常”）、跨分句的否定、同义改写（“问题出在外侧滚道”）、
 没有“剩余寿命”字样的寿命数字都可能误判或漏判。
 
-数字核对的规则（不算数字的名称、哪些键名是比例、是否检查时长与汉字数量）集中在 NumberRules 中，默认的 DEFAULT_RULES
-为上面诊断智能体的规则；质检智能体（idam.agents.quality_agent）用自己的 NumberRules，另加质检的说法检查。
+数字核对的规则（不算数字的名称、哪些键名是比例、是否检查时长与汉字数量、时间戳的核对）集中在 NumberRules 中，默认的
+DEFAULT_RULES 为上面诊断智能体的规则；质检智能体（idam.agents.quality_agent）用自己的 NumberRules，另加质检的说法检查。
+NumberRules 中只有质检智能体打开的两项（默认关闭，诊断智能体的规则不变）：
+- 时间戳（timestamps）：来源与文字中的时间戳（“2026-12-28 08:37:00”“2026 年 12 月 28 日”“08:37”）先整体取出，
+  其中的年、月、日、时、分、秒不算数字，也不作为其他数字的来源；文字中的每个时间都要与来源中的某个时间戳相同
+  （只写到分钟时比较到分钟，只写日期时比较日期）。
+- 时长有来源（minute_key_parts 不为 None）：分钟以外的时长（小时、天、周、秒……）只有在来源文字中原样出现（数字与
+  单位相同）时才接受；“N 分钟”的 N 要等于键名含 minute_key_parts 中片段的字段（如 bucket_minutes），或来源文字中
+  “N 分钟”的 N，不能只是碰巧等于别的数。
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import json
 import math
 import re
@@ -56,19 +63,23 @@ class NumberRules:
     """数字核对的规则。
 
     ignored：提取数字前先去掉的带数字的名称（正则）；fraction_key_parts：键名含这些片段的字段是比例，可写成百分数；
-    check_durations、check_chinese_numbers：是否拒绝分钟以外的时长、用汉字写的数量。
+    check_durations、check_chinese_numbers：是否检查时长、用汉字写的数量；
+    timestamps：时间戳整体核对，其中的数字不算数字、也不作为来源（见模块说明）；
+    minute_key_parts：None 时分钟以外的时长一律拒绝（诊断智能体）；给出时改为时长须有来源（见模块说明）。
     """
 
     ignored: tuple[re.Pattern, ...] = _IGNORED
     fraction_key_parts: tuple[str, ...] = FRACTION_KEY_PARTS
     check_durations: bool = True
     check_chinese_numbers: bool = True
+    timestamps: bool = False
+    minute_key_parts: tuple[str, ...] | None = None
 
     def extend(self, ignored: Iterable[re.Pattern] = (), fraction_key_parts: Iterable[str] = (),
-               **flags) -> "NumberRules":
-        """在本规则上增加不算数字的名称与比例键名，或改变检查项（check_durations、check_chinese_numbers）。"""
-        values = {"check_durations": self.check_durations, "check_chinese_numbers": self.check_chinese_numbers} | flags
-        return NumberRules((*self.ignored, *ignored), (*self.fraction_key_parts, *fraction_key_parts), **values)
+               **changes) -> "NumberRules":
+        """在本规则上增加不算数字的名称与比例键名，或改变其他设置（check_durations、timestamps 等）。"""
+        return replace(self, ignored=(*self.ignored, *ignored),
+                       fraction_key_parts=(*self.fraction_key_parts, *fraction_key_parts), **changes)
 
 
 DEFAULT_RULES = NumberRules()   # 诊断智能体（诊断报告与对话回答）的规则
@@ -78,14 +89,64 @@ _TIME_UNITS = r"(?:小时|钟头|天|日|周|星期|月|年|秒|[Hh]ours?|hrs?|h
 DURATION_RE = re.compile(
     rf"(?:\d+(?:\.\d+)?|[{_CN_DIGITS}半几数]+)\s*(?:个\s*)?(?:多\s*)?(?:半\s*)?{_TIME_UNITS}|每\s*(?:小时|天|日|周|星期|月|年)"
 )
+MINUTES_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(?:个\s*)?(?:多\s*)?(?:分钟|min(?![A-Za-z]))")
 CN_QUANTITY_RE = re.compile(
     rf"(?<!第)[{_CN_DIGITS}]+(?:\s*点\s*[{_CN_DIGITS}]+)?\s*(?:个\s*)?(?:分钟|秒|小时|钟头|天|日|周|星期|月|年|倍(?!频)|[%％])"
     rf"|百分之\s*[{_CN_DIGITS}点]+"
 )
+_CLOCK = r"\d{1,2}:\d{2}(?::\d{2})?"
+TIMESTAMP_RE = re.compile(
+    r"(?<![\d.:])(?:"
+    rf"\d{{4}}-\d{{1,2}}-\d{{1,2}}(?:[ T]{_CLOCK})?"                              # 2026-12-28 08:37:00
+    rf"|(?:\d{{4}}\s*年\s*)?\d{{1,2}}\s*月\s*\d{{1,2}}\s*日(?:\s*{_CLOCK})?"         # 2026 年 12 月 28 日 08:37
+    rf"|{_CLOCK}"                                                                   # 08:37、08:37:00
+    r")(?![\d:])"
+)
+
+
+@dataclass(frozen=True)
+class TimeMention:
+    """文字中的一个时间：日期 (年, 月, 日)（年可为 None）与时刻 (时, 分, 秒)（秒可为 None），没写的部分为 None。"""
+
+    text: str
+    date: tuple[int | None, int, int] | None
+    clock: tuple[int, int, int | None] | None
+
+    @classmethod
+    def parse(cls, text: str) -> "TimeMention":
+        date = re.match(r"(?:(\d{4})\s*[-年]\s*)?(\d{1,2})\s*[-月]\s*(\d{1,2})", text) if re.search(r"[-月]", text) else None
+        clock = re.search(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", text)
+        return cls(
+            text.strip(),
+            None if date is None else (int(date[1]) if date[1] else None, int(date[2]), int(date[3])),
+            None if clock is None else (int(clock[1]), int(clock[2]), int(clock[3]) if clock[3] else None),
+        )
+
+    def matches(self, source: "TimeMention") -> bool:
+        """是否与来源中的时间戳 source 相同（只比较本时间写出的部分）。"""
+        if self.date is not None:
+            if source.date is None:
+                return False
+            year, month, day = self.date
+            if (month, day) != source.date[1:] or (year is not None and source.date[0] not in (None, year)):
+                return False
+        if self.clock is None:
+            return self.date is not None
+        if source.clock is None:
+            return False
+        hour, minute, second = self.clock
+        return (hour, minute) == source.clock[:2] and (second is None or source.clock[2] in (None, second))
+
+
+def time_mentions(text: str) -> list[TimeMention]:
+    """文字中的时间戳（TIMESTAMP_RE），按出现顺序。"""
+    return [TimeMention.parse(m.group(0)) for m in TIMESTAMP_RE.finditer(text)]
 
 
 def strip_named_numbers(text: str, rules: NumberRules = DEFAULT_RULES) -> str:
-    """去掉不算数字的名称（默认为轴承编号、工况名、特征列名与行首列表序号）。"""
+    """去掉不算数字的名称（默认为轴承编号、工况名、特征列名与行首列表序号；rules.timestamps 时先去掉时间戳）。"""
+    if rules.timestamps:
+        text = TIMESTAMP_RE.sub(" ", text)
     for pattern in rules.ignored:
         text = pattern.sub(" ", text)
     return text
@@ -127,25 +188,38 @@ def rounds_to(written: float, decimals: int, value: float) -> bool:
 
 @dataclass
 class SourceNumbers:
-    """来源中的数值：values 为全部数值（绝对值），fractions 为其中可写成百分数的比例。"""
+    """来源中的数值：values 为全部数值（绝对值），fractions 为其中可写成百分数的比例。
+
+    以下只在对应的规则打开时收集：times 为来源文字中的时间戳（rules.timestamps）；minutes 为分钟数（键名含
+    rules.minute_key_parts 中片段的字段，以及来源文字中“N 分钟”的 N），durations 为来源文字中分钟以外的时长
+    （去掉空白与“个”，如“2小时”）。
+    """
 
     values: list[float]
     fractions: list[float]
+    times: list[TimeMention] = field(default_factory=list)
+    minutes: list[float] = field(default_factory=list)
+    durations: set[str] = field(default_factory=set)
 
 
 def _is_fraction_key(key, parts: tuple[str, ...] = FRACTION_KEY_PARTS) -> bool:
     return isinstance(key, str) and any(part in key for part in parts)
 
 
+def _duration_key(text: str) -> str:
+    return re.sub(r"[\s个]", "", text)
+
+
 def collect_numbers(obj, rules: NumberRules = DEFAULT_RULES) -> SourceNumbers:
     """JSON 风格对象中的全部数值：数字叶子（不含布尔值），以及字符串中的数字（如说明文字里的规则数值）。
 
     字符串若本身是 JSON（工具输出）先解析再收集。键名表示比例的字段（rules.fraction_key_parts）及其子项、
-    以及字符串中带 % 的数字另记为比例。
+    以及字符串中带 % 的数字另记为比例。rules.timestamps、rules.minute_key_parts 打开时另收集时间戳与时长。
     """
     out = SourceNumbers([], [])
+    minute_parts = rules.minute_key_parts
 
-    def walk(value, fraction: bool) -> None:
+    def walk(value, fraction: bool, minute: bool) -> None:
         if isinstance(value, bool) or value is None:
             return
         if isinstance(value, (int, float)):
@@ -153,11 +227,13 @@ def collect_numbers(obj, rules: NumberRules = DEFAULT_RULES) -> SourceNumbers:
                 out.values.append(abs(float(value)))
                 if fraction:
                     out.fractions.append(abs(float(value)))
+                if minute:
+                    out.minutes.append(abs(float(value)))
         elif isinstance(value, str):
             text = value.strip()
             if text[:1] in "{[":
                 try:
-                    walk(json.loads(text), fraction)
+                    walk(json.loads(text), fraction, minute)
                     return
                 except ValueError:
                     pass
@@ -166,14 +242,21 @@ def collect_numbers(obj, rules: NumberRules = DEFAULT_RULES) -> SourceNumbers:
                     out.fractions.append(token.value / 100)
                 else:
                     out.values.append(token.value)
+            if rules.timestamps:
+                out.times += time_mentions(value)
+            if minute_parts is not None:
+                stripped = strip_named_numbers(value, rules)
+                out.minutes += [float(m.group(1)) for m in MINUTES_RE.finditer(stripped)]
+                out.durations |= {_duration_key(m.group(0)) for m in DURATION_RE.finditer(stripped)}
         elif isinstance(value, Mapping):
             for k, v in value.items():
-                walk(v, fraction or _is_fraction_key(k, rules.fraction_key_parts))
+                walk(v, fraction or _is_fraction_key(k, rules.fraction_key_parts),
+                     minute or (minute_parts is not None and _is_fraction_key(k, minute_parts)))
         elif isinstance(value, Iterable):
             for v in value:
-                walk(v, fraction)
+                walk(v, fraction, minute)
 
-    walk(obj, False)
+    walk(obj, False, False)
     return out
 
 
@@ -189,14 +272,17 @@ def is_grounded(token: NumberToken, sources: SourceNumbers) -> bool:
     return any(matches_value(token, v) for v in (sources.fractions if token.percent else sources.values))
 
 
-def ungrounded_numbers(text: str, sources: Iterable, rules: NumberRules = DEFAULT_RULES) -> list[str]:
-    """text 中没有来源的数字（去重，按出现顺序，百分数带 %）。sources 为若干 JSON 风格对象或字符串。"""
-    numbers = collect_numbers(list(sources), rules)
+def _ungrounded(text: str, numbers: SourceNumbers, rules: NumberRules) -> list[str]:
     out: list[str] = []
     for token in number_tokens(text, rules):
         if str(token) not in out and not is_grounded(token, numbers):
             out.append(str(token))
     return out
+
+
+def ungrounded_numbers(text: str, sources: Iterable, rules: NumberRules = DEFAULT_RULES) -> list[str]:
+    """text 中没有来源的数字（去重，按出现顺序，百分数带 %）。sources 为若干 JSON 风格对象或字符串。"""
+    return _ungrounded(text, collect_numbers(list(sources), rules), rules)
 
 
 def mentions_value(text: str, value: float, min_decimals: int = 0, percent: bool = False) -> bool:
@@ -218,6 +304,7 @@ def mentions_integer(text: str, n: int) -> bool:
 # ---------- 发现的问题 ----------
 
 KIND_NUMBER = "number"
+KIND_TIME = "time"
 KIND_DURATION = "duration"
 KIND_CN_NUMBER = "chinese_number"
 KIND_RUL = "rul"
@@ -238,23 +325,45 @@ class Finding:
         return f"{self.label}：{'、'.join(self.items)}" if self.items else self.label
 
 
+def _unique(items: Iterable[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(i.strip() for i in items))
+
+
+def _duration_items(stripped: str, numbers: SourceNumbers, rules: NumberRules, bad_numbers: list[str]) -> tuple[str, ...]:
+    """不接受的时长：minute_key_parts 为 None 时为分钟以外的全部时长；否则为来源文字中没有的分钟以外的时长，以及
+    N 不等于来源中任何分钟数的“N 分钟”（N 已作为没有来源的数字提示过的不重复列出）。"""
+    durations = [m.group(0) for m in DURATION_RE.finditer(stripped)]
+    if rules.minute_key_parts is None:
+        return _unique(durations)
+    items = [d for d in durations if _duration_key(d) not in numbers.durations]
+    for m in MINUTES_RE.finditer(stripped):
+        token = NumberToken(m.group(1))
+        if str(token) not in bad_numbers and not any(matches_value(token, v) for v in numbers.minutes):
+            items.append(m.group(0))
+    return _unique(items)
+
+
 def number_findings(text: str, sources: Iterable, rules: NumberRules = DEFAULT_RULES) -> list[Finding]:
-    """没有来源的数字，以及（按 rules）分钟以外的时长、用汉字写的数量。"""
+    """没有来源的数字，以及（按 rules）没有来源的时间、不接受的时长、用汉字写的数量。"""
+    numbers = collect_numbers(list(sources), rules)
     findings = []
-    bad = ungrounded_numbers(text, sources, rules)
+    bad = _ungrounded(text, numbers, rules)
     if bad:
         findings.append(Finding(KIND_NUMBER, "没有来源的数字", tuple(bad)))
+    if rules.timestamps:
+        times = _unique(t.text for t in time_mentions(text) if not any(t.matches(s) for s in numbers.times))
+        if times:
+            findings.append(Finding(KIND_TIME, "来源中没有的时间", times))
     stripped = strip_named_numbers(text, rules)
-    checks = (
-        (rules.check_durations, KIND_DURATION, "分钟以外的时长", DURATION_RE),
-        (rules.check_chinese_numbers, KIND_CN_NUMBER, "用汉字写的数量", CN_QUANTITY_RE),
-    )
-    for enabled, kind, label, pattern in checks:
-        if not enabled:
-            continue
-        items = tuple(dict.fromkeys(m.group(0).strip() for m in pattern.finditer(stripped)))
+    if rules.check_durations:
+        items = _duration_items(stripped, numbers, rules, bad)
         if items:
-            findings.append(Finding(kind, label, items))
+            label = "分钟以外的时长" if rules.minute_key_parts is None else "来源中没有的时长"
+            findings.append(Finding(KIND_DURATION, label, items))
+    if rules.check_chinese_numbers:
+        items = _unique(m.group(0) for m in CN_QUANTITY_RE.finditer(stripped))
+        if items:
+            findings.append(Finding(KIND_CN_NUMBER, "用汉字写的数量", items))
     return findings
 
 

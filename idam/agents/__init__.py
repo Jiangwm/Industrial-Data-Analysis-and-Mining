@@ -11,5 +11,7 @@
 - quality_acceptance：质检智能体手工验收脚本的自动运行（python -m idam.agents.quality_acceptance）
 - grounding：核对大模型文字中的数字是否有来源、结论是否与诊断服务一致（两个智能体、诊断报告与验收共用）
 - turns：一轮问答的运行与工具调用记录（两个智能体共用）
-- transcripts：验收记录的检查项与 Markdown 写法（两个验收脚本共用）
+- jsonutil：工具输出的 JSON 写法（浮点数四舍五入，两个智能体的工具共用）
+- chat_ui：诊断页与质检页共用的对话区（Streamlit）
+- acceptance：验收的检查项、对话记录写法、系统提示的记录与结果文件的写出（两个验收脚本共用）
 """

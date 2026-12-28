@@ -279,12 +279,11 @@ def process_cause_lookup(config: dict):
     第二个返回值为给用户的说明（索引不存在时提示先 build）。"""
     if "rag" not in config:
         return None, None
-    from idam.neu.rag import ProcessDocIndex
+    from idam.neu.rag import BUILD_HINT, ProcessDocIndex
 
     index = ProcessDocIndex.from_config(config)
     if not index.exists:
-        return None, ("未找到工艺文件索引，本次发出的缺陷预警不附带关联工艺原因摘要；"
-                      "请先运行 python -m idam.neu.rag build")
+        return None, f"未找到工艺文件索引，本次发出的缺陷预警不附带关联工艺原因摘要；{BUILD_HINT}"
     return index.cause_lookup, "缺陷预警的关联工艺原因摘要取自工艺文件索引"
 
 

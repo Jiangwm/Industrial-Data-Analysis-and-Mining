@@ -1,21 +1,18 @@
 """诊断服务结果 → 交给大模型的 JSON：诊断智能体的工具输出与诊断报告的生成共用。
 
-浮点数保留 TOOL_FLOAT_DECIMALS 位小数（只为缩短输出；诊断报告的数据字段不经过这里，直接取自 DiagnosisReport）。
+写成 JSON 时浮点数保留 TOOL_FLOAT_DECIMALS 位小数（idam.agents.jsonutil.to_json，只为缩短输出；诊断报告的数据字段
+不经过这里，直接取自 DiagnosisReport）。
 每个输出都带上中文名（失效部位、风险等级、状态、特征），以及判断规则的数值（连续多少个异常快照触发等），
 让回答中出现的规则数字也有来源。真实失效部位、真实剩余寿命与总寿命不进入任何输出；寿命进度 life_progress
 （= 快照序号 / 总寿命，回放时才知道）也不交给大模型（HIDDEN_FIELDS），否则可以由它反推总寿命和真实剩余寿命。
 """
 
-from collections.abc import Mapping
-import json
-import math
-
 import pandas as pd
 
+from idam.agents.jsonutil import TOOL_FLOAT_DECIMALS  # noqa: F401 诊断工具的测试按它核对小数位数
 from idam.bearing.diagnosis import RISK_LEVEL_ZH, DiagnosisReport, DiagnosisSettings, SnapshotEvidence, trigger_transitions
 from idam.bearing.metadata import FAILURE_LOCATION_ZH
 
-TOOL_FLOAT_DECIMALS = 4
 HIDDEN_FIELDS = ("life_progress",)  # 诊断报告中不交给大模型的字段
 
 STATUS_NORMAL, STATUS_WATCH, STATUS_TRIGGERED = "normal", "watch", "triggered"
@@ -51,25 +48,6 @@ def feature_label_zh(feature: str) -> str:
         name = _FEATURE_STAT_ZH[stat]
         return f"{CHANNEL_ZH[channel]}{' ' if name.isascii() else ''}{name}"
     return feature
-
-
-def round_floats(obj, decimals: int = TOOL_FLOAT_DECIMALS):
-    """递归地把浮点数四舍五入到 decimals 位，NaN / inf 改为 None（输出可严格写成 JSON）。"""
-    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
-        return obj
-    if isinstance(obj, float):
-        return round(obj, decimals) if math.isfinite(obj) else None
-    if isinstance(obj, Mapping):
-        return {k: round_floats(v, decimals) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [round_floats(v, decimals) for v in obj]
-    if hasattr(obj, "item"):  # numpy 标量
-        return round_floats(obj.item(), decimals)
-    return obj
-
-
-def to_json(payload) -> str:
-    return json.dumps(round_floats(payload), ensure_ascii=False, allow_nan=False)
 
 
 def rules_payload(settings: DiagnosisSettings) -> dict:

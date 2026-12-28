@@ -19,7 +19,8 @@ from typing import Protocol
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from idam.agents.diagnosis_payload import curve_payload, diagnosis_payload, evidence_payload, to_json
+from idam.agents.diagnosis_payload import curve_payload, diagnosis_payload, evidence_payload
+from idam.agents.jsonutil import to_json
 from idam.bearing.diagnosis import DiagnosisReport, DiagnosisSettings, SnapshotEvidence
 from idam.bearing.metadata import BEARINGS
 

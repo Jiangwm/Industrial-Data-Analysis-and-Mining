@@ -5,7 +5,6 @@
 没有大模型 key 时，回放、曲线和诊断报告（文字由模板生成）照常可用，对话区给出提示并禁用。
 """
 
-import json
 from pathlib import Path
 import sys
 
@@ -15,6 +14,7 @@ if str(ROOT) not in sys.path:  # 从任意目录启动时也能导入 idam
 
 import streamlit as st
 
+from idam.agents.chat_ui import ask_agent, question_input, show_turn
 from idam.agents.diagnosis_agent import SUGGESTED_QUESTIONS, AgentTurn, DiagnosisAgent
 from idam.agents.diagnosis_payload import STATUS_SHORT_ZH, STATUS_ZH, status_of
 from idam.agents.diagnosis_report import build_report_document, generate_report, render_report_markdown
@@ -197,28 +197,18 @@ replay_panel()
 # ---------- 对话 ----------
 
 
-def show_turn(turn: AgentTurn) -> None:
-    with st.chat_message("user"):
-        st.markdown(turn.question)
-        st.caption(f"提问时的回放状态：{turn.bearing_id} 第 {turn.snapshot_index} 个快照")
-    with st.chat_message("assistant"):
-        st.markdown(turn.answer or "（没有回答）")
-        if turn.findings:
-            st.warning(FINDINGS_HINT + "\n\n" + "\n".join(f"- {f.describe()}" for f in turn.findings))
-        if turn.tool_calls:
-            with st.expander(f"工具调用 {len(turn.tool_calls)} 次：{'、'.join(turn.tool_names)}"):
-                for call in turn.tool_calls:
-                    st.markdown(f"`{call.name}({json.dumps(call.args, ensure_ascii=False)})`")
-                    st.json(call.output, expanded=False)
-        else:
-            st.caption("本轮没有调用工具")
+def show(turn: AgentTurn) -> None:
+    show_turn(turn, f"提问时的回放状态：{turn.bearing_id} 第 {turn.snapshot_index} 个快照", FINDINGS_HINT)
 
 
 def get_agent() -> DiagnosisAgent:
+    """会话的诊断智能体，回放状态设为当前的轴承与快照。"""
     if "diag_agent" not in state:
         toolkit = DiagnosisToolkit(service, ReplayContext(state.diag_bearing, state.diag_k), bearings, split)
         state.diag_agent = DiagnosisAgent(toolkit, get_llm())
-    return state.diag_agent
+    agent = state.diag_agent
+    agent.context.bearing_id, agent.context.snapshot_index = state.diag_bearing, state.diag_k
+    return agent
 
 
 st.divider()
@@ -229,26 +219,11 @@ if not llm_ready:
     st.caption("对话需要大模型 API key（见页面顶部的提示）。")
 
 for past in state.diag_turns:
-    show_turn(past)
+    show(past)
 
-suggested = None
-for col, question in zip(st.columns(len(SUGGESTED_QUESTIONS)), SUGGESTED_QUESTIONS):
-    if col.button(question, key=f"diag_suggest_{question}", disabled=not llm_ready, width="stretch"):
-        suggested = question
-typed = st.chat_input("向诊断智能体提问，如：这个轴承还能用多久？", key="diag_chat", disabled=not llm_ready)
-question = typed or suggested
-if question and llm_ready:
-    try:
-        agent = get_agent()
-    except LLMConfigError as e:
-        st.error(str(e))
-    else:
-        agent.context.bearing_id, agent.context.snapshot_index = state.diag_bearing, state.diag_k
-        try:
-            with st.spinner("诊断智能体正在调用工具……"):
-                turn = agent.ask(question)
-        except Exception as e:  # noqa: BLE001 只显示异常类型：异常信息可能含接口返回的内容
-            st.error(f"大模型调用失败（{type(e).__name__}），请检查网络与 .env 配置后重试。")
-        else:
-            state.diag_turns.append(turn)
-            show_turn(turn)
+question = question_input("diag", SUGGESTED_QUESTIONS, "向诊断智能体提问，如：这个轴承还能用多久？", llm_ready)
+if question:
+    turn = ask_agent(get_agent, question, "诊断智能体正在调用工具……")
+    if turn is not None:
+        state.diag_turns.append(turn)
+        show(turn)

@@ -138,7 +138,7 @@ class SentenceTransformerEmbedder:
         how = "（已尝试从 Hugging Face 下载）" if self.allow_download else "（只使用本地缓存）"
         raise EmbeddingUnavailable(
             f"无法加载 embedding 模型 {self.name}{how}：{type(error).__name__}。"
-            "请运行 python -m idam.neu.rag build 下载模型并建立工艺文件索引；"
+            f"{BUILD_HINT}（下载模型并建立工艺文件索引）；"
             "访问 huggingface.co 较慢时可设置环境变量 HF_ENDPOINT=https://hf-mirror.com，或在 [rag] embedding_model 中填写本地模型目录"
         ) from None
 
@@ -343,7 +343,7 @@ class ProcessDocIndex:
         built_with = (collection.metadata or {}).get("embedding_model")
         embedder = self.embedder
         if built_with != embedder.name:
-            raise ValueError(f"工艺文件索引由 embedding 模型 {built_with} 建立，当前为 {embedder.name}，请重新运行 python -m idam.neu.rag build")
+            raise ValueError(f"工艺文件索引由 embedding 模型 {built_with} 建立，当前为 {embedder.name}，{BUILD_HINT} 重建索引")
         where = None if not conditions else conditions[0] if len(conditions) == 1 else {"$and": conditions}
         result = collection.query(query_embeddings=[embedder.embed_query(query)], n_results=k, where=where,
                                   include=["documents", "metadatas", "distances"])
@@ -357,7 +357,7 @@ class ProcessDocIndex:
         got = self._collection().get(where={"$and": [{"defect_class": name}, {"section": section}]},
                                      include=["documents", "metadatas"])
         if not got["ids"]:
-            raise LookupError(f"工艺文件索引中没有 {CLASS_ZH[name]}的“{section}”一节，请重新运行 python -m idam.neu.rag build")
+            raise LookupError(f"工艺文件索引中没有 {CLASS_ZH[name]}的“{section}”一节，{BUILD_HINT} 重建索引")
         return self._chunk(1, got["ids"][0], got["documents"][0], got["metadatas"][0], None)
 
     def cause_summary(self, defect_class: str) -> str:
