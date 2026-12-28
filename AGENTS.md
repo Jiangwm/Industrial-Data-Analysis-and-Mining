@@ -6,6 +6,8 @@
 
 统一使用 conda 环境 `agents`（Python 3.12）：`conda run -n agents python <script>.py`。依赖清单在 `requirements.txt`，PyTorch 为 CUDA 12.6 构建，详见 `.kiro/steering/python-env.md`。
 
+命令一律在 PowerShell 7（`pwsh`）中执行，不用 Windows PowerShell 5.1；派生子代理时同样要求。详见 `.kiro/steering/shell.md`。
+
 ## 实训报告
 
 报告模板在 `docs/report/实训报告.md`，每日记录模板在 `docs/report/daily/每日记录模板.md`。完成工单时，须同步更新报告对应章节（实现过程、实验结果、图表），并在报告附录 A“工单完成记录”中登记。报告引用的图片放在 `docs/report/figures/`，数字取自 `results/` 下的指标文件。
