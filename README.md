@@ -20,6 +20,7 @@ Industrial-Data-Analysis-and-Mining/
 │   └── neu/                   # NEU：缺陷类别、共用划分表、分类数据与模型、训练与对照实验命令、探索绘图、YOLO 转换与检测器、质检服务（quality/）、工艺文件 RAG（rag/）
 ├── configs/                   # 配置文件（bearing.toml、neu.toml：数据目录、划分方案、训练超参数）
 ├── app/                       # Streamlit 多页应用：Home.py 首页，pages/1_诊断.py 诊断页，pages/2_质检.py 质检页
+├── scripts/                   # 一键启动应用：start_app.ps1（PowerShell）、start_app.bat（双击运行）
 ├── .env.example               # 大模型配置模板（复制为 .env 后填写 key；.env 不纳入 Git）
 ├── notebooks/                 # 探索分析 notebook（只调用 idam 中的函数）
 ├── tests/                     # pytest 测试，测试数据在临时目录中生成
@@ -27,7 +28,9 @@ Industrial-Data-Analysis-and-Mining/
 ├── docs/                      # 数据集元数据说明与建模实操指南（纳入 Git 管理）
 │   ├── XJTU-SY/               # XJTU-SY 滚动轴承数据集文档（4 篇）
 │   ├── NEU/                   # NEU-CLS & NEU-DET 表面缺陷数据集文档（3 篇）
-│   └── process/               # 工艺文件：每个缺陷类别一份（6 篇），实训自编的教学材料，不是权威工艺标准
+│   ├── process/               # 工艺文件：每个缺陷类别一份（6 篇），实训自编的教学材料，不是权威工艺标准
+│   ├── report/                # 实训报告（实训报告.md）、报告图片、验收对话记录与每日记录模板
+│   └── demo/                  # 分组汇报的演示脚本（汇报演示脚本.md）
 └── datasets/                  # 本地实验数据目录（已在 .gitignore 中忽略）
     ├── XJTU-SY/               # 择取工况 1（35Hz12kN）全寿命振动数据，约 774.7 MB
     └── NEU-DET/               # 包含 NEU-CLS 与 NEU-DET 两套视觉数据，约 102.0 MB
@@ -42,6 +45,9 @@ Industrial-Data-Analysis-and-Mining/
 ```powershell
 # 运行全部测试
 conda run -n agents python -m pytest
+
+# 检查实训报告：引用的图片是否都在 docs/report/figures/、有没有未引用的图、图表编号是否重复或缺号
+conda run -n agents python -m idam.report_check
 
 # 导出轴承快照特征表到 results/bearing/snapshot_features_<划分方案>.csv
 conda run -n agents python -m idam.bearing.export_features
@@ -129,14 +135,75 @@ Copy-Item .env.example .env   # 在 .env 中填写 IDAM_LLM_API_KEY；留空时�
 | `IDAM_LLM_TEMPERATURE`、`IDAM_LLM_TIMEOUT` | `0.2`、`60` | 可选：采样温度、单次请求超时（秒） |
 | `IDAM_LLM_DOTENV` | 项目根目录的 `.env` | 可选，只能用环境变量设置：改读另一个 `.env` 文件（测试中用它避开项目的 `.env`） |
 
-`.env` 已在 `.gitignore` 中，不要把 key 写进其他文件。在项目根目录用 agents 环境的 python 启动应用，浏览器打开 http://localhost:8501：
+`.env` 已在 `.gitignore` 中，不要把 key 写进其他文件。
+
+#### 一键启动
+
+在项目根目录双击 `scripts\start_app.bat`，或在 PowerShell 7 中运行下面的命令，然后在浏览器打开 http://localhost:8501（按 Ctrl+C 停止）：
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File scripts\start_app.ps1                        # 启动应用
+pwsh -ExecutionPolicy Bypass -File scripts\start_app.ps1 -CheckOnly             # 只检查 python 与下面的前置条件，不启动
+pwsh -ExecutionPolicy Bypass -File scripts\start_app.ps1 -Port 8502 -Headless   # 换端口、不自动打开浏览器
+```
+
+- `start_app.bat` 有 PowerShell 7（`pwsh`）时用它运行 `start_app.ps1`，没有时改用 Windows PowerShell 5.1；参数原样传给 `start_app.ps1`（如 `start_app.bat -Port 8502 -Headless`）。没有安装 PowerShell 7 时，把上面命令中的 `pwsh` 换成 `powershell` 也能运行。
+- 脚本按以下顺序查找 conda 环境 `agents` 的 python：环境变量 `IDAM_PYTHON`（python.exe 的完整路径）、已激活的 `agents` 环境、用户目录下 `.conda`、`miniconda3`、`anaconda3` 的 `envs\agents`（以及 `%LOCALAPPDATA%`、`%ProgramData%` 下的同名目录）、`conda env list`；都找不到时改用 `conda run --no-capture-output -n agents`。然后在项目根目录运行 `python -m streamlit run app/Home.py`。
+- 启动前逐项报告缺少的前置条件（只说明 key 是否存在，不显示 key）。缺少时照常启动，相关功能在页面上给出提示。
+- 脚本让应用只监听本机（`--server.address localhost`），同一网络中的其他电脑打不开页面：对话会用 `.env` 中的 key 调用大模型。确实需要从其他电脑访问时，在参数末尾加 `--server.address 0.0.0.0`。
+- 脚本中的提示是英文：Windows PowerShell 5.1 按系统代码页读取没有 BOM 的 `.ps1` 文件，所以脚本只用 ASCII 字符。
+
+不用脚本时，在项目根目录直接运行：
 
 ```powershell
 conda activate agents
 python -m streamlit run app/Home.py
 # 不激活环境时：conda run --no-capture-output -n agents python -m streamlit run app/Home.py
 # 或直接调用环境中的 python：C:\Users\<用户名>\.conda\envs\agents\python.exe -m streamlit run app/Home.py
+```
 
+**前置条件**（按顺序准备；命令在项目根目录、`agents` 环境中运行，各命令的说明见上面的“代码运行”）：
+
+1. **数据**：`datasets/XJTU-SY/35Hz12kN/`（诊断页回放时读取原始快照）与 `datasets/NEU-DET/`（质检页读取测试集图片），见下文“二、`datasets/` 本地实验数据”。
+2. **大模型 key**：复制 `.env.example` 为 `.env` 并填写 `IDAM_LLM_API_KEY`（或设置环境变量 `DEEPSEEK_API_KEY`），见上表。
+3. **模型与索引**：
+
+```powershell
+# 诊断页（划分方案见 configs/bearing.toml 的 split）
+python -m idam.bearing.fit_preprocessor     # 特征预处理器与健康基线 results/bearing/health_baselines_<划分方案>.csv
+python -m idam.bearing.train_classifier     # 随机森林 / SVM 失效部位分类（诊断服务默认用 SVM）
+python -m idam.bearing.train_rul            # 随机森林 / GBR 剩余寿命（诊断服务用随机森林）
+python -m idam.bearing.diagnosis fit        # Isolation Forest 异常检测
+# 质检页
+python -m idam.neu.export_split             # NEU 共用划分表 results/neu/split.csv
+python -m idam.neu.train_detector           # YOLO11n（GPU，约 24 min），权重 results/neu/det/yolo11n/weights/best.pt
+python -m idam.neu.rag build                # 工艺文件索引 results/neu/rag/chroma/；第一次运行时下载 bge-small-zh-v1.5
+```
+
+`export_features`、1D-CNN、RNN / LSTM 与 LSTM 剩余寿命模型只用于报告中的模型对比，应用不需要。
+
+**缺少前置条件时**：
+
+| 缺少 | 仍可用 | 不可用 |
+| :--- | :--- | :--- |
+| 大模型 key | 诊断页的回放、异常分数曲线与诊断报告的数据部分（文字由模板生成）；质检页的处理、看板与缺陷预警 | 两个页面的对话，“用大模型撰写报告文字” |
+| 诊断服务的模型（上面前 4 条命令） | 首页、质检页 | 诊断页的回放（页面给出需要运行的命令） |
+| YOLO11n 权重 | 首页、诊断页；质检页显示页面数据库中已有的数据 | 质检页的处理按钮 |
+| 工艺文件索引 | 质检页的处理、看板与缺陷预警（不附带关联工艺原因摘要） | 对话中的工艺文件检索 |
+| embedding 模型（索引已建立） | 缺陷预警的关联工艺原因摘要（不需要模型） | 对话中的工艺文件检索 |
+
+分组汇报的演示流程、示例问题、预期回答与备用方案见 `docs/demo/汇报演示脚本.md`。
+
+#### 页面
+
+- 首页 `app/Home.py` 显示大模型配置状态。诊断页 `app/pages/1_诊断.py`：选择测试轴承，按步、拖动或自动播放回放快照，查看异常分数曲线与最新诊断报告，并向诊断智能体提问。质检页 `app/pages/2_质检.py`：逐批处理模拟产线（“处理下一批”“处理剩余全部”，YOLO 有 GPU 时用 GPU），查看各机台的缺陷看板、机台趋势与最新缺陷预警（附带工艺文件中的可能工艺原因），并向质检智能体提问（`app/pages/` 下按文件名前缀的数字排序）。
+- 诊断报告的数字与类别字段由代码从诊断服务填入；对话回答由代码核对数字与结论，发现没有来源的数字或与诊断服务矛盾的说法时在回答下方提示。换轴承、重置或回放退回到提问时的快照之前，对话清空。
+- 诊断页需要诊断服务的模型（上面“诊断服务”的 `fit` 及其前置训练）。没有 key 时回放、曲线和诊断报告的数据部分照常可用，报告文字由模板生成，对话区禁用并给出提示。
+- 质检页需要 YOLO11n 权重、共用划分表与工艺文件索引（`python -m idam.neu.rag build`），使用自己的数据库 `results/neu/quality/app.db`（与命令行的 `quality.db` 分开，可在页面上清空）。质检智能体只能读取检测记录，唯一写入数据的工具是“处理下一批图片”；回答经代码核对（数字的来源、是否声称修改了数据、引用的工艺文件是否来自本轮检索）。没有 key 时处理、看板与缺陷预警照常可用，对话区禁用；没有工艺文件索引或 embedding 模型时页面给出提示，其余功能照常。
+
+#### 验收
+
+```powershell
 # 诊断智能体验收：按 docs/acceptance/diagnosis_agent.md 用真实大模型提问（约 11 次调用），对话记录写入 results/agents/diagnosis_acceptance.md
 python -m idam.agents.diagnosis_acceptance
 
@@ -144,11 +211,6 @@ python -m idam.agents.diagnosis_acceptance
 # 对话记录写入 results/agents/quality_acceptance.md（副本 docs/report/transcripts/quality_acceptance.md）
 python -m idam.agents.quality_acceptance
 ```
-
-- 首页 `app/Home.py` 显示大模型配置状态。诊断页 `app/pages/1_诊断.py`：选择测试轴承，按步、拖动或自动播放回放快照，查看异常分数曲线与最新诊断报告，并向诊断智能体提问。质检页 `app/pages/2_质检.py`：逐批处理模拟产线（“处理下一批”“处理剩余全部”，YOLO 有 GPU 时用 GPU），查看各机台的缺陷看板、机台趋势与最新缺陷预警（附带工艺文件中的可能工艺原因），并向质检智能体提问（`app/pages/` 下按文件名前缀的数字排序）。
-- 诊断报告的数字与类别字段由代码从诊断服务填入；对话回答由代码核对数字与结论，发现没有来源的数字或与诊断服务矛盾的说法时在回答下方提示。换轴承、重置或回放退回到提问时的快照之前，对话清空。
-- 诊断页需要诊断服务的模型（上面“诊断服务”的 `fit` 及其前置训练）。没有 key 时回放、曲线和诊断报告的数据部分照常可用，报告文字由模板生成，对话区禁用并给出提示。
-- 质检页需要 YOLO11n 权重、共用划分表与工艺文件索引（`python -m idam.neu.rag build`），使用自己的数据库 `results/neu/quality/app.db`（与命令行的 `quality.db` 分开，可在页面上清空）。质检智能体只能读取检测记录，唯一写入数据的工具是“处理下一批图片”；回答经代码核对（数字的来源、是否声称修改了数据、引用的工艺文件是否来自本轮检索）。没有 key 时处理、看板与缺陷预警照常可用，对话区禁用；没有工艺文件索引或 embedding 模型时页面给出提示，其余功能照常。
 
 ---
 
