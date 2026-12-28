@@ -2,9 +2,8 @@
 
 from pathlib import Path
 
+from idam.config import PROJECT_ROOT
 from idam.report_check import Label, check_report, main
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def write_report(tmp_path: Path, text: str, figures: tuple[str, ...] = ()) -> Path:
@@ -68,7 +67,7 @@ def test_duplicate_gap_order_and_dangling_labels(tmp_path):
 
 def test_project_report_is_consistent():
     """docs/report/实训报告.md 引用的图都在 figures/ 下，figures/ 中的图都被引用，编号没有重复、缺号或悬空引用。"""
-    result = check_report(ROOT / "docs" / "report" / "实训报告.md")
+    result = check_report(PROJECT_ROOT / "docs" / "report" / "实训报告.md")
 
     assert result.missing_images == []
     assert result.outside_figures == []
@@ -77,3 +76,11 @@ def test_project_report_is_consistent():
     assert result.numbering_gaps == []
     assert result.out_of_order == []
     assert result.dangling_references == []
+
+
+def test_default_report_resolved_from_project_root(tmp_path, monkeypatch, capsys):
+    """不带参数时检查项目的报告，与当前目录无关。"""
+    monkeypatch.chdir(tmp_path)
+
+    assert main([]) == 0
+    assert "图片文件不存在：无" in capsys.readouterr().out

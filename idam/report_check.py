@@ -20,7 +20,9 @@ from pathlib import Path
 import re
 import sys
 
-DEFAULT_REPORT = "docs/report/实训报告.md"
+from idam.config import project_path
+
+DEFAULT_REPORT = "docs/report/实训报告.md"  # 相对项目根目录
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
 
 _FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.M | re.S)
@@ -75,16 +77,19 @@ def image_references(text: str) -> list[str]:
     return list(dict.fromkeys(m.group(1) for m in _IMAGE.finditer(strip_code(text))))
 
 
+def _labels(pattern: re.Pattern, text: str) -> list[Label]:
+    return [Label(m.group(1), int(m.group(2)), int(m.group(3)), m.group(4))
+            for m in pattern.finditer(strip_code(text))]
+
+
 def figure_labels(text: str) -> list[Label]:
     """报告中的【图 x-y】【表 x-y】编号，按出现顺序（代码中的不算）。"""
-    return [Label(m.group(1), int(m.group(2)), int(m.group(3)), m.group(4))
-            for m in _LABEL.finditer(strip_code(text))]
+    return _labels(_LABEL, text)
 
 
 def label_references(text: str) -> list[Label]:
     """正文中不带【】的“图 x-y”“表 x-y”引用（代码中的不算）。"""
-    return [Label(m.group(1), int(m.group(2)), int(m.group(3)), m.group(4))
-            for m in _REFERENCE.finditer(strip_code(text))]
+    return _labels(_REFERENCE, text)
 
 
 def numbering_issues(labels: list[Label]) -> tuple[list[Label], list[str], list[str]]:
@@ -185,10 +190,12 @@ def format_check(result: ReportCheck) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="检查实训报告的图片引用与图表编号")
-    parser.add_argument("report", nargs="?", default=DEFAULT_REPORT, help=f"报告路径（默认 {DEFAULT_REPORT}）")
+    parser.add_argument("report", nargs="?", default=DEFAULT_REPORT,
+                        help=f"报告路径（默认 {DEFAULT_REPORT}，相对路径按项目根目录解析）")
     parser.add_argument("--figures", default=None, help="图片目录（默认为报告旁的 figures/）")
     args = parser.parse_args(argv)
-    result = check_report(args.report, args.figures)
+    figures = project_path(args.figures) if args.figures is not None else None
+    result = check_report(project_path(args.report), figures)
     print(format_check(result))
     return 0 if result.ok else 1
 

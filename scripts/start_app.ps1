@@ -27,25 +27,28 @@
     system code page, so the script is kept ASCII-only.
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\start_app.ps1
+    pwsh -ExecutionPolicy Bypass -File scripts\start_app.ps1
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\start_app.ps1 -Port 8502 -Headless
+    pwsh -ExecutionPolicy Bypass -File scripts\start_app.ps1 -Port 8502 -Headless
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\start_app.ps1 -CheckOnly
+    pwsh -ExecutionPolicy Bypass -File scripts\start_app.ps1 -CheckOnly
+.NOTES
+    Prefer PowerShell 7 (pwsh). Windows PowerShell 5.1 ("powershell" instead of "pwsh") also works,
+    and start_app.bat falls back to it when pwsh is not installed.
 #>
 param(
     [int]$Port = 8501,
     [switch]$Headless,    # do not open a browser (e.g. when the browser is opened by hand)
     [switch]$CheckOnly,   # only print the python found and the prerequisites, do not start
-    [string]$EnvName = "agents",
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$StreamlitArgs
 )
 
 $ErrorActionPreference = "Stop"
+$EnvName = "agents"   # the project's conda environment (.kiro/steering/python-env.md)
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
-$env:PYTHONIOENCODING = "utf-8"
+$env:PYTHONUTF8 = "1"   # UTF-8 mode, so that Chinese output is not garbled (.kiro/steering/shell.md)
 
 function Find-EnvPython([string]$Name) {
     if ($env:IDAM_PYTHON) {
@@ -98,6 +101,7 @@ function Test-Prerequisites {
     $hasKey = $false
     if ($env:IDAM_LLM_API_KEY -or $env:DEEPSEEK_API_KEY) { $hasKey = $true }
     $dotenv = Join-Path $Root ".env"
+    if ($env:IDAM_LLM_DOTENV) { $dotenv = $env:IDAM_LLM_DOTENV }   # same override as idam/llm.py
     if ((-not $hasKey) -and (Test-Path $dotenv)) {
         foreach ($line in Get-Content $dotenv) {
             if ($line -match '^\s*(IDAM_LLM_API_KEY|DEEPSEEK_API_KEY)\s*=\s*\S+') { $hasKey = $true }
