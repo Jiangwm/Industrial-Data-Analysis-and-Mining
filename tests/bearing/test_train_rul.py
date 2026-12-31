@@ -87,12 +87,13 @@ def test_same_bearings_with_separate_windows_train_one_model():
 
 
 def test_fixed_bearing_split_trains_one_model_on_full_life():
-    scheme = get_split_scheme("fixed_bearing")
+    for name in ("fixed_bearing", "fixed_bearing_c12"):
+        scheme = get_split_scheme(name)
 
-    folds = plan_folds(scheme, (0.20, 1.0), (0.55, 1.0))
+        folds = plan_folds(scheme, (0.20, 1.0), (0.55, 1.0))
 
-    assert len(folds) == 1 and folds[0].held_out is None
-    assert (folds[0].train_bearings, folds[0].test_bearings) == (scheme.train_bearings, scheme.test_bearings)
+        assert len(folds) == 1 and folds[0].held_out is None
+        assert (folds[0].train_bearings, folds[0].test_bearings) == (scheme.train_bearings, scheme.test_bearings)
 
 
 def test_leave_one_out_needs_another_training_bearing():

@@ -116,7 +116,7 @@ conda run -n agents python -m idam.neu.rag eval                                 
 ```
 
 - 轴承数据探索与特征筛选见 `notebooks/bearing_eda.ipynb`（先运行 `fit_preprocessor`），NEU 数据探索见 `notebooks/neu_eda.ipynb`，图片同时保存到 `docs/report/figures/`。
-- 划分方案在 `configs/bearing.toml` 的 `split` 中设置：只有工况 1 数据时用 `within_bearing_time`（同轴承内训练 20%~55%、测试 55%~70%）；补齐工况 2、3 后改为 `fixed_bearing`（ADR-0001 固定轴承划分）。也可用 `--split` 临时覆盖。
+- 划分方案在 `configs/bearing.toml` 的 `split` 中设置：只有工况 1 数据时用 `within_bearing_time`（同轴承内训练 20%~55%、测试 55%~70%）；只有工况 1、2 数据时可用 `fixed_bearing_c12`（固定轴承划分去掉工况 3 的轴承，只用来跑通流程，ADR-0003）；补齐工况 2、3 后改为 `fixed_bearing`（ADR-0001 固定轴承划分）。也可用 `--split` 临时覆盖。
 - 若 `conda run` 在打印中文输出时报 `UnicodeEncodeError: 'gbk'`，加上 `--no-capture-output`，如 `conda run --no-capture-output -n agents python -m pytest`。
 
 ### 智能体应用（Streamlit）
