@@ -6,6 +6,7 @@
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from idam import config as config_module
 from idam.agents.diagnosis_agent import AgentTurn
 from idam.agents.grounding import Finding
 from idam.bearing.diagnosis import DiagnosisService
@@ -18,6 +19,10 @@ HOME = PROJECT_ROOT / "app" / "Home.py"
 @pytest.fixture
 def page(fake_service, clean_llm_env, clear_caches, monkeypatch):
     monkeypatch.setattr(DiagnosisService, "from_config", classmethod(lambda cls, *args, **kwargs: fake_service))
+    # 假诊断服务用工况 1 的轴承，所以把划分方案定为 within_bearing_time，与 configs/bearing.toml 当前的 split 无关
+    real_load_config = config_module.load_config
+    monkeypatch.setattr(config_module, "load_config",
+                        lambda path: {**real_load_config(path), "split": "within_bearing_time"})
     return AppTest.from_file(str(PAGE), default_timeout=60)
 
 

@@ -3,6 +3,7 @@
 用法（项目根目录，conda 环境 agents）：
     python -m idam.agents.diagnosis_acceptance
     python -m idam.agents.diagnosis_acceptance --bearing Bearing1_3 --normal-index 20 --triggered-index 100
+    python -m idam.agents.diagnosis_acceptance --split fixed_bearing_c12 --bearing Bearing1_2 --out-dir results/agents/fixed_bearing_c12 --no-copy
 
 按脚本依次提问并生成诊断报告，自动检查：回答前调用了预期的工具；回答通过诊断页同样的检查
 （DiagnosisAgent.ask 中的 answer_findings：数字都能在本轮工具输出、诊断服务的输出或问题中找到来源，失效部位、
@@ -60,7 +61,7 @@ from idam.agents.grounding import (
 from idam.bearing.diagnosis import RISK_LEVEL_ZH, DiagnosisService
 from idam.bearing.diagnosis.service import DEFAULT_CONFIG
 from idam.bearing.metadata import FAILURE_LOCATION_ZH, get_bearing
-from idam.bearing.splits import get_split_scheme
+from idam.bearing.splits import SPLIT_SCHEMES, get_split_scheme
 from idam.config import load_config
 from idam.llm import LLMConfigError, create_chat_model, load_llm_settings, message_text
 
@@ -343,7 +344,8 @@ def transcript_json(run: AcceptanceRun, meta: dict) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m idam.agents.diagnosis_acceptance", description="诊断智能体验收：真实大模型 + 本地模型")
     parser.add_argument("--config", default=DEFAULT_CONFIG, help=f"轴承配置文件（默认 {DEFAULT_CONFIG}）")
-    parser.add_argument("--bearing", default="Bearing1_3", help="回放的测试轴承（默认 Bearing1_3）")
+    parser.add_argument("--split", choices=sorted(SPLIT_SCHEMES), help="划分方案，覆盖配置中的 split")
+    parser.add_argument("--bearing", default="Bearing1_3", help="回放的测试轴承（默认 Bearing1_3，within_bearing_time 的测试轴承）")
     parser.add_argument("--normal-index", type=int, default=20, help="未触发预测的早期快照（默认 20）")
     parser.add_argument("--triggered-index", type=int, default=100, help="已触发预测的快照（默认 100）")
     parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR, help=f"输出目录（默认 {DEFAULT_OUT_DIR}）")
@@ -352,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
-    scheme = get_split_scheme(config["split"])
+    scheme = get_split_scheme(args.split or config["split"])
     if args.bearing not in scheme.test_bearings:
         raise SystemExit(f"错误：{args.bearing} 不是 {scheme.name} 的测试轴承")
     try:
@@ -361,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     except LLMConfigError as e:
         raise SystemExit(f"错误：{e}") from None
 
-    service = DiagnosisService.from_config(config)
+    service = DiagnosisService.from_config(config, scheme.name)
     toolkit = DiagnosisToolkit(service, ReplayContext(args.bearing, args.normal_index), scheme.test_bearings, scheme.name)
     run = AcceptanceRun(service, DiagnosisAgent(toolkit, llm), llm, args.bearing, args.normal_index, args.triggered_index)
     try:

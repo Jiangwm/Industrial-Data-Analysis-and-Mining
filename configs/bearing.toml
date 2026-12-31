@@ -2,8 +2,10 @@
 data_root = "datasets/XJTU-SY"
 results_dir = "results/bearing"
 
-# 划分方案（见 docs/adr/0001-failure-location-labels-and-fixed-bearing-split.md）：
+# 划分方案（见 docs/adr/0001-failure-location-labels-and-fixed-bearing-split.md、0003-interim-split-conditions-1-2.md）：
 # - "within_bearing_time"：只有工况 1 数据时的临时方案，同轴承内训练 20%~55%、测试 55%~70%
+# - "fixed_bearing_c12"：只有工况 1、2 数据时的临时方案，即固定轴承划分去掉工况 3 的轴承，只用来跑通流程，
+#   结果不作结论，所以不设为默认；运行时用 --split fixed_bearing_c12（实训报告 4.6 节）
 # - "fixed_bearing"：ADR-0001 的固定轴承划分，补齐工况 2、3 数据后改用此项
 split = "within_bearing_time"
 
